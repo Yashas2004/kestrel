@@ -1,0 +1,16 @@
+# build output
+build/
+*.o
+compile_commands.json
+
+# python
+.venv/
+__pycache__/
+
+# model weights (huge, never commit)
+models/
+*.safetensors
+*.gguf
+
+# editor
+.vscode/
