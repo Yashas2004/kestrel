@@ -4,7 +4,8 @@
 
 kestrel is a small LLM inference engine written from scratch in C++20. It loads Llama-architecture
 models from GGUF files (F32 or Q8_0 weights) and from Karpathy's llama2.c checkpoints, memory-maps
-the weights, and generates text greedily on the CPU. The hot paths are hand-written: an AVX2/FMA
+the weights, and generates text on the CPU: greedily, by temperature and top-p sampling, or as an
+interactive chat with the model's chat template. The hot paths are hand-written: an AVX2/FMA
 packed matmul micro-kernel, row-dot matvecs for decode, and Q8_0 kernels that quantize activations
 and match ggml bit for bit, all parallelized with OpenMP. Its output is checked token for token
 against llama2.c and llama.cpp. There are no dependencies beyond the C++ standard library and OpenMP
@@ -74,12 +75,54 @@ decode: 35 tokens in 0.899 s = 38.94 tok/s, 42.8 GB/s of weights (1099.4 MB per 
 | `--steps N` | positions to run, prompt included (default 256; 0 means the context size) |
 | `--ctx N` | KV cache size in positions (default 2048, or the model's training context if smaller) |
 | `--threads N` | threads for the kernels (default: all) |
+| `--temp T` | sampling temperature (default 0: greedy argmax) |
+| `--top-p P` | nucleus sampling threshold in [0, 1] (default 0.9; 0 or 1 samples from the whole distribution) |
+| `--seed N` | RNG seed for sampling (default 0: the current time, as run.c) |
+| `--chat` | interactive chat using the GGUF file's chat template; `--steps` then limits each reply (0: no limit) |
+| `--system TEXT` | system prompt for `--chat` |
 | `--debug-logits` | print prompt/generated token ids and the top-2 logits of every step to stderr |
 | `--version`, `--help` | |
 
-Generation is greedy (argmax). It stops after `--steps` positions, or at end of sequence (EOS for
-GGUF models, BOS for llama2.c models, as run.c does). `achieved tok/s` is timed from the first
-token, like run.c; `decode` counts only the steps after the prompt, like llama.cpp's "eval time".
+Generation is greedy (argmax) by default. With `--temp` above 0 it samples exactly as run.c does:
+logits divided by the temperature, softmax, one random draw from run.c's xorshift generator, then
+top-p (nucleus) sampling, or sampling from the whole distribution when top-p is 0 or 1. The same
+`--seed` gives the same text as run.c's `-s` (see verification below). Generation stops after
+`--steps` positions, or when the model generates EOS (llama2.c models also stop at BOS, as run.c
+does). `achieved tok/s` is timed from the first token, like run.c; `decode` counts only the steps
+after the prompt, like llama.cpp's "eval time".
+
+```sh
+# sampled, reproducible: the same text as llama2.c's  run stories15M.bin -t 1.0 -p 0.9 -s 42
+./build-release/kestrel_cli --model models/stories15M.bin --tokenizer models/tokenizer.bin \
+    --temp 1.0 --top-p 0.9 --seed 42
+```
+
+### Chat
+
+`--chat` reads one message per line from stdin and streams each reply. The conversation's KV cache
+is kept between turns, so each turn processes only its new tokens. `/reset` starts a new
+conversation and `/exit` (or Ctrl-D) quits. When the context is full, kestrel says so: a reply that
+fills it is cut off, and a message that no longer fits is refused until `/reset`. (`--ctx` sets
+the context size.)
+
+```text
+$ ./build-release/kestrel_cli --model models/tinyllama-1.1b-chat-v1.0.Q8_0.gguf --chat \
+      --system "You are a helpful assistant. Keep answers short."
+chat: 2048 positions of context. /reset starts a new conversation, /exit or Ctrl-D quits.
+> What is the capital of France?
+The capital of France is Paris.
+> And what is it famous for? Answer in one sentence.
+France is famous for its cuisine, culture, art, and history.
+> /reset
+(new conversation)
+> What did I ask you before?
+I don't have access to your previous conversation with me. Please provide me with the conversation you want to ask me about.
+```
+
+The chat template is read from the GGUF metadata (`tokenizer.chat_template`). kestrel has no Jinja
+engine: it recognizes TinyLlama's Zephyr-style template and implements it directly, inserting
+`</s>` as the EOS token id rather than parsing it from text, and refuses other templates with an
+error.
 
 Other tools: `build-release/gguf_dump FILE [--all]` prints a GGUF file's metadata and tensor table;
 `build-release/bench/kestrel_bench` runs the kernel benchmarks.
@@ -101,6 +144,11 @@ differences never change the argmax on these prompts.
   more strings: punctuation, digits, newlines, accented and CJK text, an emoji needing byte
   fallback, an unknown character, leading and double spaces. (Prompt text that spells a special
   token, such as `</s>`, is not parsed as one, as in run.c; llama.cpp parses it.)
+- Chat prompts: for a one-turn conversation, with and without a system message, and a two-turn
+  one, kestrel's chat-template token ids are identical to llama-tokenize's on the rendered text
+  (`<|system|>\n...</s>\n<|user|>\n...</s>\n<|assistant|>\n`, special tokens parsed). The
+  rendering is the template's own (Hugging Face's `trim_blocks`, as llama.cpp's Jinja engine
+  renders it).
 - Stock `llama-simple` stores its KV cache in F16 (with flash attention). Its output and kestrel's
   agree for the first 31 generated tokens and then take different sides of a near-tie between
   " girl" and " person":
@@ -119,6 +167,20 @@ differences never change the argmax on these prompts.
 - RoPE was checked in llama.cpp's source rather than assumed: the `llama` architecture uses ggml's
   normal mode, which rotates adjacent pairs, as kestrel does.
 
+**Sampling vs llama2.c.** The sampler is a port of run.c's, kept in its float arithmetic and
+operation order: the same xorshift RNG, division by the temperature, run.c's softmax, one coin per
+token, and run.c's top-p cutoff, sort and truncation (glibc's `qsort` is a stable merge sort, so a
+stable sort keeps the same order for equal probabilities). On stories15M with `-t 1.0 -p 0.9
+-s 42 -n 256` and the default empty prompt, kestrel's output is byte-identical to run.c's (688
+bytes, 170 tokens up to run.c's BOS stop), at 1, 16 and all threads; so is a 256-step case with
+top-p 0.95. Exact agreement is a property of these cases, not a guarantee: kestrel's logits differ
+from run.c's in the last bits. Top-p cuts off the long tail, which keeps the margins wide. Sampling from
+the whole distribution (top-p 0 or 1) is fragile: with the coin near 1 it picks a tail token after
+summing about 32,000 probabilities. Of three such runs tried, one matched, and two diverged
+partway, for example `-t 1.2 -p 1.0 -s 123` at generated step 81, where the two cumulative sums
+differed by 5.4e-7 at a coin of 0.99925858. The details are in
+[tests/data/stories15M_sampled_golden.txt](tests/data/stories15M_sampled_golden.txt).
+
 **Q8_0 kernels vs ggml.** Quantization (scale `amax/127` stored as fp16, round half to even) and
 the dot product (the sign trick with `maddubs`, per-block FMA, ggml's lane summation order) follow
 ggml's AVX2 code. A local program linked against llama.cpp's `libggml-cpu` compared them on 2,000
@@ -126,12 +188,14 @@ random rows and 1,999 matvec rows (every row-tail case of the 4-row kernel): 0 b
 In the repository, tests check the SIMD kernels bit for bit against a plain scalar reference, and
 check that results are identical at every thread count.
 
-**Golden-token tests.** `ctest` runs the stories15M cases at 1 thread and at all threads, and the
-TinyLlama case: tokenizer ids always, and all 64 generated tokens whenever the AVX2 kernels are
-built in (skipped in a plain Debug build, where the scalar fallback would take minutes). Tests
+**Golden-token tests.** `ctest` runs the stories15M cases at 1 thread and at all threads, the
+three seeded sampling cases against run.c's tokens, the chat-template ids against llama-tokenize,
+and the TinyLlama case: tokenizer ids always, and all 64 generated tokens (plus a chat reply that
+must stop at EOS) whenever the AVX2 kernels are built in (skipped in a plain Debug build, where the
+scalar fallback would take minutes). Tests
 that need a model skip cleanly when `models/` is empty.
 
-**Build configurations.** All 98 tests pass in four configurations:
+**Build configurations.** All 130 tests pass in four configurations:
 
 | Configuration | Purpose |
 |---|---|
@@ -140,8 +204,11 @@ that need a model skip cleanly when `models/` is empty.
 | Release, native | the configuration that is benchmarked |
 | Release, `KESTREL_OPENMP=OFF` | single-threaded build compiles and behaves the same |
 
-Unit tests cover the rest: the GGUF parser (every metadata type, alignment edge cases, every
-truncation of a file throws), shape validation of models, fp16 conversion (every half value, and
+Unit tests cover the rest: the sampler's pieces (RNG values from run.c's functions, the
+multinomial and top-p boundaries, ties, sampling frequencies), chat sessions (a second turn over
+the kept KV cache equals feeding the whole conversation from position 0; the context-limit error
+and `/reset`), the GGUF parser (every metadata type, alignment edge cases, every truncation of a
+file throws), shape validation of models, fp16 conversion (every half value, and
 all rounding cases against F16C), and the kernels against naive references.
 
 ## Performance
@@ -220,7 +287,9 @@ the memory ceiling.
 | `gguf`, `gguf_model` | GGUF v3 parser; Llama model from GGUF metadata and tensors |
 | `weights` | format-neutral weight views (`Matrix`: F32 or Q8_0, `LlamaWeights`) |
 | `tokenizer` | SentencePiece-style BPE, from llama2.c's `tokenizer.bin` or GGUF metadata |
-| `transformer` | the forward pass and greedy generation |
+| `transformer` | the forward pass and the generation loop |
+| `sampler` | run.c's RNG and sampler: greedy, temperature, top-p |
+| `chat` | the chat template (TinyLlama's) and multi-turn chat sessions over one KV cache |
 | `src/main.cpp` | `kestrel_cli` |
 | `tools/` | `download_models.sh`, `gguf_dump` |
 | `tests/`, `bench/` | GoogleTest suites with golden data; Google Benchmark kernels |
@@ -236,7 +305,8 @@ the memory ceiling.
    - Attention over positions 0..pos, heads in parallel, with each KV head shared by a group of
      query heads; output matvec; add to `x`.
    - RMSNorm; quantize once; gate and up matvecs; SwiGLU; quantize; down matvec; add to `x`.
-3. Final RMSNorm, then the output matvec gives the logits; generation takes the argmax.
+3. Final RMSNorm, then the output matvec gives the logits; the sampler picks the next token
+   (argmax when greedy).
 
 The same pass runs llama2.c and GGUF models: loaders produce weight views, and each matrix
 dispatches to the f32 or the Q8_0 matvec.
@@ -270,11 +340,12 @@ dispatches to the f32 or the Q8_0 matvec.
   a clear error.
 - **Batched prefill.** Prompts are fed one token at a time. The packed matmul (89% of single-core
   peak) is benchmarked but not yet used: prefill as one matmul per weight would use it.
-- **Sampling.** Greedy only: no temperature, top-k, top-p or repetition penalty.
+- **Sampling.** Temperature and top-p (as llama2.c); no top-k, min-p or repetition penalty.
 - **F16 KV cache.** The cache is f32, twice the memory of llama.cpp's default. An F16 option
   would halve it, and would remove the main known source of disagreement with stock llama.cpp
   (the step-31 near-tie above).
-- **Chat template.** Prompts are raw text: no chat template, and special-token text is not parsed.
+- **Chat templates.** Only TinyLlama's Zephyr-style template is recognized; there is no Jinja
+  engine. Outside chat mode, special-token text in a prompt is not parsed.
 - Llama architecture only; Linux x86-64 only; AVX2 for speed.
 
 ## License
