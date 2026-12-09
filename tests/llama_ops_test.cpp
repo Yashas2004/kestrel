@@ -1,0 +1,351 @@
+#include "kestrel/llama_ops.hpp"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cmath>
+#include <complex>
+#include <cstddef>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "kestrel/ops.hpp"
+#include "kestrel/tensor.hpp"
+#include "kestrel/threading.hpp"
+
+using kestrel::Tensor;
+using kestrel::ops::KVCache;
+using Shape = Tensor::Shape;
+namespace ops = kestrel::ops;
+
+namespace {
+
+constexpr float kTol = 1e-5f;
+
+Tensor random_tensor(const Shape& shape, unsigned seed) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    Tensor t(shape);
+    for (std::size_t i = 0; i < t.numel(); ++i) {
+        t.data()[i] = dist(rng);
+    }
+    return t;
+}
+
+void expect_all_near(const Tensor& actual, const std::vector<float>& expected, float tol = kTol) {
+    ASSERT_EQ(actual.numel(), expected.size());
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_NEAR(actual.data()[i], expected[i], tol) << "element " << i;
+    }
+}
+
+// Restores the thread count when a test ends.
+class ThreadCountGuard {
+   public:
+    ThreadCountGuard() : saved_(kestrel::get_num_threads()) {}
+    ~ThreadCountGuard() { kestrel::set_num_threads(saved_); }
+    ThreadCountGuard(const ThreadCountGuard&) = delete;
+    ThreadCountGuard& operator=(const ThreadCountGuard&) = delete;
+
+   private:
+    int saved_;
+};
+
+// --- Naive references (tests only) -------------------------------------------------
+
+// RoPE written a different way: treat each pair as a complex number
+// x0 + i*x1 and multiply by e^(i * angle), all in double.
+Tensor rope_naive(const Tensor& x, std::size_t pos, float theta) {
+    const std::size_t n_heads = x.shape()[0];
+    const std::size_t head_dim = x.shape()[1];
+    Tensor out(x.shape());
+    for (std::size_t h = 0; h < n_heads; ++h) {
+        for (std::size_t pair = 0; pair < head_dim / 2; ++pair) {
+            const double freq =
+                std::pow(static_cast<double>(theta),
+                         -2.0 * static_cast<double>(pair) / static_cast<double>(head_dim));
+            const std::complex<double> rotation = std::polar(1.0, static_cast<double>(pos) * freq);
+            const std::complex<double> value(x.at({h, 2 * pair}), x.at({h, 2 * pair + 1}));
+            const std::complex<double> rotated = value * rotation;
+            out.at({h, 2 * pair}) = static_cast<float>(rotated.real());
+            out.at({h, 2 * pair + 1}) = static_cast<float>(rotated.imag());
+        }
+    }
+    return out;
+}
+
+// Attention from the general ops: for each head, gather K and V for its kv
+// head, then scores = q_h * K^T / sqrt(d) with matmul_naive, softmax, and
+// out_h = probs * V with matmul_naive.
+Tensor attention_naive(const Tensor& q, const KVCache& cache, std::size_t layer, std::size_t pos) {
+    const std::size_t n_heads = q.shape()[0];
+    const std::size_t head_dim = q.shape()[1];
+    const std::size_t n_kv_heads = cache.n_kv_heads();
+    const std::size_t group = n_heads / n_kv_heads;
+    const std::size_t seq_len = pos + 1;
+    const Tensor keys = cache.read_keys(layer, pos);      // [seq, kv_heads, d]
+    const Tensor values = cache.read_values(layer, pos);  // [seq, kv_heads, d]
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+
+    Tensor out(Shape{n_heads, head_dim});
+    for (std::size_t h = 0; h < n_heads; ++h) {
+        const std::size_t g = h / group;
+
+        Tensor q_h(Shape{1, head_dim});
+        for (std::size_t d = 0; d < head_dim; ++d) {
+            q_h.at({0, d}) = q.at({h, d});
+        }
+        Tensor k_transposed(Shape{head_dim, seq_len});
+        Tensor v(Shape{seq_len, head_dim});
+        for (std::size_t t = 0; t < seq_len; ++t) {
+            for (std::size_t d = 0; d < head_dim; ++d) {
+                k_transposed.at({d, t}) = keys.at({t, g, d});
+                v.at({t, d}) = values.at({t, g, d});
+            }
+        }
+
+        Tensor scores = ops::matmul_naive(q_h, k_transposed);  // [1, seq]
+        for (std::size_t t = 0; t < seq_len; ++t) {
+            scores.data()[t] *= scale;
+        }
+        const Tensor probs = ops::softmax(scores);
+        const Tensor out_h = ops::matmul_naive(probs, v);  // [1, d]
+        for (std::size_t d = 0; d < head_dim; ++d) {
+            out.at({h, d}) = out_h.at({0, d});
+        }
+    }
+    return out;
+}
+
+// Fills positions 0..pos of `layer` with random keys and values.
+void fill_cache(KVCache& cache, std::size_t layer, std::size_t pos, unsigned seed) {
+    const Shape kv_shape{cache.n_kv_heads(), cache.head_dim()};
+    for (std::size_t t = 0; t <= pos; ++t) {
+        cache.write(layer, t, random_tensor(kv_shape, seed + 2 * t),
+                    random_tensor(kv_shape, seed + 2 * t + 1));
+    }
+}
+
+}  // namespace
+
+// --- RoPE ------------------------------------------------------------------------
+
+TEST(Rope, PositionZeroIsIdentity) {
+    Tensor x(Shape{2, 4}, {1, 2, 3, 4, -5, 6, -7, 8});
+    ops::rope(x, 0, 4);
+    expect_all_near(x, {1, 2, 3, 4, -5, 6, -7, 8});
+}
+
+TEST(Rope, PositionOneMatchesHandComputedValues) {
+    // head_dim = 4 gives two pairs per head:
+    //   pair 0: freq = 1 / 10000^(0/4) = 1     -> angle 1 rad
+    //           cos 1 = 0.5403023, sin 1 = 0.8414710
+    //   pair 1: freq = 1 / 10000^(2/4) = 0.01  -> angle 0.01 rad
+    //           cos 0.01 = 0.9999500, sin 0.01 = 0.0099998
+    // Rotation: (x0, x1) -> (x0 cos - x1 sin, x0 sin + x1 cos)
+    //   (1, 2) -> (0.5403023 - 1.6829420, 0.8414710 + 1.0806046)
+    //          =  (-1.1426397, 1.9220756)
+    //   (3, 4) -> (2.9998500 - 0.0399993, 0.0299995 + 3.9998000)
+    //          =  (2.9598507, 4.0297995)
+    Tensor x(Shape{1, 4}, {1, 2, 3, 4});
+    ops::rope(x, 1, 4);
+    expect_all_near(x, {-1.1426397f, 1.9220756f, 2.9598507f, 4.0297995f});
+}
+
+TEST(Rope, PreservesEachPairNorm) {
+    // A rotation never changes length, so |(x0, x1)| must be the same before
+    // and after, for every pair of every head.
+    const Tensor before = random_tensor({4, 64}, 1);
+    Tensor after = before;
+    ops::rope(after, 123, 64);
+    for (std::size_t h = 0; h < 4; ++h) {
+        for (std::size_t i = 0; i < 64; i += 2) {
+            const float norm_before = std::hypot(before.at({h, i}), before.at({h, i + 1}));
+            const float norm_after = std::hypot(after.at({h, i}), after.at({h, i + 1}));
+            EXPECT_NEAR(norm_after, norm_before, kTol) << "head " << h << " pair " << i / 2;
+        }
+    }
+}
+
+TEST(Rope, MatchesComplexReference) {
+    for (std::size_t pos : {1u, 7u, 100u, 4095u}) {
+        SCOPED_TRACE("pos " + std::to_string(pos));
+        const Tensor x = random_tensor({8, 128}, 2);
+        Tensor actual = x;
+        ops::rope(actual, pos, 128);
+        const Tensor expected = rope_naive(x, pos, 10000.0f);
+        for (std::size_t i = 0; i < x.numel(); ++i) {
+            ASSERT_NEAR(actual.data()[i], expected.data()[i], kTol) << "element " << i;
+        }
+    }
+}
+
+TEST(Rope, RejectsBadShapes) {
+    Tensor x(Shape{2, 4});
+    EXPECT_THROW(ops::rope(x, 0, 8), std::invalid_argument);  // head_dim mismatch
+    Tensor odd(Shape{2, 3});
+    EXPECT_THROW(ops::rope(odd, 0, 3), std::invalid_argument);  // odd head_dim
+    Tensor flat(Shape{8});
+    EXPECT_THROW(ops::rope(flat, 0, 8), std::invalid_argument);  // not 2D
+}
+
+// --- KV cache ----------------------------------------------------------------------
+
+TEST(KVCache, WriteThenReadRoundTrips) {
+    KVCache cache(3, 5, 2, 4);  // 3 layers, 5 positions, 2 kv heads, head_dim 4
+    const Tensor k = random_tensor({2, 4}, 10);
+    const Tensor v = random_tensor({2, 4}, 11);
+    cache.write(1, 3, k, v);
+
+    const float* k_read = cache.key_at(1, 3);
+    const float* v_read = cache.value_at(1, 3);
+    for (std::size_t i = 0; i < 8; ++i) {
+        EXPECT_EQ(k_read[i], k.data()[i]);
+        EXPECT_EQ(v_read[i], v.data()[i]);
+    }
+
+    // read_keys returns positions 0..3; only position 3 was written.
+    const Tensor keys = cache.read_keys(1, 3);
+    EXPECT_EQ(keys.shape(), (Shape{4, 2, 4}));
+    for (std::size_t g = 0; g < 2; ++g) {
+        for (std::size_t d = 0; d < 4; ++d) {
+            EXPECT_EQ(keys.at({3, g, d}), k.at({g, d}));
+            EXPECT_EQ(keys.at({0, g, d}), 0.0f);
+        }
+    }
+}
+
+TEST(KVCache, WritesDoNotLeakIntoOtherSlots) {
+    KVCache cache(2, 3, 1, 2);
+    cache.write(0, 1, Tensor::full({1, 2}, 5.0f), Tensor::full({1, 2}, 6.0f));
+    // Neighbouring position and the same position in the other layer stay zero.
+    EXPECT_EQ(cache.key_at(0, 0)[1], 0.0f);
+    EXPECT_EQ(cache.key_at(0, 2)[0], 0.0f);
+    EXPECT_EQ(cache.key_at(1, 1)[0], 0.0f);
+    EXPECT_EQ(cache.value_at(1, 1)[1], 0.0f);
+    EXPECT_EQ(cache.key_at(0, 1)[1], 5.0f);
+    EXPECT_EQ(cache.value_at(0, 1)[0], 6.0f);
+}
+
+TEST(KVCache, RejectsBadIndicesAndShapes) {
+    KVCache cache(2, 3, 1, 2);
+    const Tensor kv(Shape{1, 2});
+    EXPECT_THROW(cache.write(2, 0, kv, kv), std::out_of_range);
+    EXPECT_THROW(cache.write(0, 3, kv, kv), std::out_of_range);
+    EXPECT_THROW(cache.write(0, 0, Tensor(Shape{2, 2}), kv), std::invalid_argument);
+    EXPECT_THROW(cache.key_at(0, 3), std::out_of_range);
+    EXPECT_THROW(cache.read_values(5, 0), std::out_of_range);
+}
+
+// --- Attention ---------------------------------------------------------------------
+
+struct AttentionCase {
+    std::size_t n_heads;
+    std::size_t n_kv_heads;
+    std::size_t head_dim;
+    std::size_t pos;
+};
+
+void check_attention(const AttentionCase& c, unsigned seed) {
+    SCOPED_TRACE("heads " + std::to_string(c.n_heads) + ", kv heads " +
+                 std::to_string(c.n_kv_heads) + ", head_dim " + std::to_string(c.head_dim) +
+                 ", pos " + std::to_string(c.pos));
+    ThreadCountGuard guard;
+    const int max_threads = kestrel::get_num_threads();
+
+    KVCache cache(2, c.pos + 4, c.n_kv_heads, c.head_dim);
+    const std::size_t layer = 1;
+    fill_cache(cache, layer, c.pos, seed);
+    const Tensor q = random_tensor({c.n_heads, c.head_dim}, seed + 1000);
+    const Tensor expected = attention_naive(q, cache, layer, c.pos);
+
+    kestrel::set_num_threads(1);
+    const Tensor single = ops::attention(q, cache, layer, c.pos, c.n_kv_heads);
+
+    for (int threads : {1, max_threads}) {
+        SCOPED_TRACE(std::to_string(threads) + " threads");
+        kestrel::set_num_threads(threads);
+        const Tensor actual = ops::attention(q, cache, layer, c.pos, c.n_kv_heads);
+        ASSERT_EQ(actual.shape(), (Shape{c.n_heads, c.head_dim}));
+        for (std::size_t i = 0; i < expected.numel(); ++i) {
+            ASSERT_NEAR(actual.data()[i], expected.data()[i], kTol) << "element " << i;
+            // Each head is computed by one thread, so threads change nothing.
+            ASSERT_EQ(actual.data()[i], single.data()[i]) << "element " << i;
+        }
+    }
+}
+
+TEST(Attention, MatchesNaiveWithEqualHeads) {
+    for (std::size_t pos : {0u, 1u, 7u}) {
+        check_attention({4, 4, 16, pos}, 100);
+    }
+}
+
+TEST(Attention, MatchesNaiveWithGroupedQueryHeads) {
+    for (std::size_t pos : {0u, 1u, 7u}) {
+        check_attention({8, 2, 16, pos}, 200);
+    }
+}
+
+TEST(Attention, MatchesNaiveWhenThreaded) {
+    // Large enough to pass the threading threshold:
+    // 2 * 32 heads * 201 positions * 64 = 823,296 multiply-adds.
+    check_attention({32, 8, 64, 200}, 300);
+}
+
+TEST(Attention, AtPositionZeroReturnsTheOnlyValue) {
+    // With one position, softmax gives it weight 1, so every query head
+    // returns exactly the value vector of its kv head.
+    KVCache cache(1, 4, 2, 8);
+    const Tensor v = random_tensor({2, 8}, 400);
+    cache.write(0, 0, random_tensor({2, 8}, 401), v);
+    const Tensor out = ops::attention(random_tensor({4, 8}, 402), cache, 0, 0, 2);
+    for (std::size_t h = 0; h < 4; ++h) {
+        for (std::size_t d = 0; d < 8; ++d) {
+            EXPECT_NEAR(out.at({h, d}), v.at({h / 2, d}), kTol) << "head " << h;
+        }
+    }
+}
+
+TEST(Attention, RejectsBadArguments) {
+    KVCache cache(1, 4, 2, 8);
+    EXPECT_THROW(ops::attention(Tensor(Shape{3, 8}), cache, 0, 0, 2),
+                 std::invalid_argument);  // 3 heads, not a multiple of 2
+    EXPECT_THROW(ops::attention(Tensor(Shape{4, 4}), cache, 0, 0, 2),
+                 std::invalid_argument);  // wrong head_dim
+    EXPECT_THROW(ops::attention(Tensor(Shape{4, 8}), cache, 0, 0, 4),
+                 std::invalid_argument);  // n_kv_heads differs from cache
+    EXPECT_THROW(ops::attention(Tensor(Shape{4, 8}), cache, 0, 4, 2),
+                 std::out_of_range);  // pos past max_seq_len
+    EXPECT_THROW(ops::attention(Tensor(Shape{4, 8}), cache, 1, 0, 2),
+                 std::out_of_range);  // no layer 1
+}
+
+// --- SwiGLU ------------------------------------------------------------------------
+
+TEST(Swiglu, MatchesHandComputedValues) {
+    // silu(g) * u with silu(g) = g / (1 + e^-g):
+    //   silu(0)  * 5    = 0
+    //   silu(1)  * 2    = 0.7310586 * 2    =  1.4621172
+    //   silu(-1) * 3    = -0.2689414 * 3   = -0.8068243
+    //   silu(2)  * -0.5 = 1.7615942 * -0.5 = -0.8807971
+    const Tensor gate(Shape{2, 2}, {0, 1, -1, 2});
+    const Tensor up(Shape{2, 2}, {5, 2, 3, -0.5f});
+    expect_all_near(ops::swiglu(gate, up), {0.0f, 1.4621172f, -0.8068243f, -0.8807971f});
+}
+
+TEST(Swiglu, MatchesSiluTimesUp) {
+    const Tensor gate = random_tensor({3, 50}, 500);
+    const Tensor up = random_tensor({3, 50}, 501);
+    const Tensor expected = ops::mul(ops::silu(gate), up);
+    const Tensor actual = ops::swiglu(gate, up);
+    for (std::size_t i = 0; i < expected.numel(); ++i) {
+        ASSERT_NEAR(actual.data()[i], expected.data()[i], kTol) << "element " << i;
+    }
+}
+
+TEST(Swiglu, RejectsShapeMismatch) {
+    EXPECT_THROW(ops::swiglu(Tensor(Shape{2, 3}), Tensor(Shape{3, 2})), std::invalid_argument);
+}

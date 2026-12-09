@@ -1,0 +1,232 @@
+#include "kestrel/llama_ops.hpp"
+
+#include <cmath>
+#include <cstddef>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace kestrel::ops {
+
+namespace {
+
+std::string shape_to_string(const Tensor::Shape& shape) {
+    std::string text = "[";
+    for (std::size_t i = 0; i < shape.size(); ++i) {
+        if (i > 0) {
+            text += ", ";
+        }
+        text += std::to_string(shape[i]);
+    }
+    text += "]";
+    return text;
+}
+
+// Below this many multiply-adds per call, attention runs on one thread.
+// Same reasoning as matmul's threshold: 64^3 = 262,144 multiply-adds is a
+// few microseconds of work, about what starting a thread team costs. For a
+// 32-head, head_dim 128 model (2 * 32 * 128 = 8,192 multiply-adds per
+// position for scores and values) threads start helping around pos 32.
+constexpr std::size_t kAttentionParallelMinWork = 64 * 64 * 64;
+
+}  // namespace
+
+// --- RoPE ----------------------------------------------------------------------
+
+void rope(Tensor& x, std::size_t pos, std::size_t head_dim, float theta) {
+    if (x.ndim() != 2 || x.shape()[1] != head_dim) {
+        throw std::invalid_argument("rope: x must be [n_heads, " + std::to_string(head_dim) +
+                                    "], got " + shape_to_string(x.shape()));
+    }
+    if (head_dim % 2 != 0) {
+        throw std::invalid_argument("rope: head_dim must be even, got " + std::to_string(head_dim));
+    }
+
+    const std::size_t n_heads = x.shape()[0];
+    for (std::size_t i = 0; i < head_dim; i += 2) {
+        // i is the even index 2 * pair, so i / head_dim is the 2i / head_dim
+        // of the formula. The angle is computed in double: pos * freq for
+        // pos in the thousands would lose digits in float.
+        const double freq = 1.0 / std::pow(static_cast<double>(theta),
+                                           static_cast<double>(i) / static_cast<double>(head_dim));
+        const double angle = static_cast<double>(pos) * freq;
+        const float cos_a = static_cast<float>(std::cos(angle));
+        const float sin_a = static_cast<float>(std::sin(angle));
+
+        for (std::size_t h = 0; h < n_heads; ++h) {
+            float* pair = x.data() + h * head_dim + i;
+            const float x0 = pair[0];
+            const float x1 = pair[1];
+            pair[0] = x0 * cos_a - x1 * sin_a;
+            pair[1] = x0 * sin_a + x1 * cos_a;
+        }
+    }
+}
+
+// --- KV cache ------------------------------------------------------------------
+
+KVCache::KVCache(std::size_t n_layers, std::size_t max_seq_len, std::size_t n_kv_heads,
+                 std::size_t head_dim)
+    : n_layers_(n_layers),
+      max_seq_len_(max_seq_len),
+      n_kv_heads_(n_kv_heads),
+      head_dim_(head_dim),
+      keys_(n_layers * max_seq_len * n_kv_heads * head_dim, 0.0f),
+      values_(n_layers * max_seq_len * n_kv_heads * head_dim, 0.0f) {}
+
+std::size_t KVCache::offset(std::size_t layer, std::size_t pos) const {
+    if (layer >= n_layers_) {
+        throw std::out_of_range("KVCache: layer " + std::to_string(layer) + " out of range (" +
+                                std::to_string(n_layers_) + " layers)");
+    }
+    if (pos >= max_seq_len_) {
+        throw std::out_of_range("KVCache: position " + std::to_string(pos) +
+                                " out of range (max_seq_len " + std::to_string(max_seq_len_) + ")");
+    }
+    const std::size_t token_size = n_kv_heads_ * head_dim_;
+    return (layer * max_seq_len_ + pos) * token_size;
+}
+
+void KVCache::write(std::size_t layer, std::size_t pos, const Tensor& k, const Tensor& v) {
+    const Tensor::Shape expected{n_kv_heads_, head_dim_};
+    if (k.shape() != expected || v.shape() != expected) {
+        throw std::invalid_argument("KVCache::write: k and v must be " + shape_to_string(expected) +
+                                    ", got " + shape_to_string(k.shape()) + " and " +
+                                    shape_to_string(v.shape()));
+    }
+    const std::size_t start = offset(layer, pos);
+    for (std::size_t i = 0; i < k.numel(); ++i) {
+        keys_[start + i] = k.data()[i];
+        values_[start + i] = v.data()[i];
+    }
+}
+
+const float* KVCache::key_at(std::size_t layer, std::size_t pos) const {
+    return keys_.data() + offset(layer, pos);
+}
+
+const float* KVCache::value_at(std::size_t layer, std::size_t pos) const {
+    return values_.data() + offset(layer, pos);
+}
+
+Tensor KVCache::read_keys(std::size_t layer, std::size_t pos) const {
+    const std::size_t start = offset(layer, 0);
+    offset(layer, pos);  // bounds check for pos
+    Tensor out(Tensor::Shape{pos + 1, n_kv_heads_, head_dim_});
+    for (std::size_t i = 0; i < out.numel(); ++i) {
+        out.data()[i] = keys_[start + i];
+    }
+    return out;
+}
+
+Tensor KVCache::read_values(std::size_t layer, std::size_t pos) const {
+    const std::size_t start = offset(layer, 0);
+    offset(layer, pos);  // bounds check for pos
+    Tensor out(Tensor::Shape{pos + 1, n_kv_heads_, head_dim_});
+    for (std::size_t i = 0; i < out.numel(); ++i) {
+        out.data()[i] = values_[start + i];
+    }
+    return out;
+}
+
+// --- Attention -----------------------------------------------------------------
+
+Tensor attention(const Tensor& q, const KVCache& cache, std::size_t layer, std::size_t pos,
+                 std::size_t n_kv_heads) {
+    if (n_kv_heads != cache.n_kv_heads()) {
+        throw std::invalid_argument("attention: n_kv_heads " + std::to_string(n_kv_heads) +
+                                    " does not match the cache's " +
+                                    std::to_string(cache.n_kv_heads()));
+    }
+    const std::size_t head_dim = cache.head_dim();
+    if (q.ndim() != 2 || q.shape()[1] != head_dim) {
+        throw std::invalid_argument("attention: q must be [n_heads, " + std::to_string(head_dim) +
+                                    "], got " + shape_to_string(q.shape()));
+    }
+    const std::size_t n_heads = q.shape()[0];
+    if (n_kv_heads == 0 || n_heads % n_kv_heads != 0) {
+        throw std::invalid_argument("attention: n_heads " + std::to_string(n_heads) +
+                                    " must be a multiple of n_kv_heads " +
+                                    std::to_string(n_kv_heads));
+    }
+    cache.key_at(layer, pos);  // bounds check for layer and pos before going parallel
+
+    const std::size_t heads_per_kv = n_heads / n_kv_heads;
+    const std::size_t seq_len = pos + 1;
+    const std::size_t token_size = n_kv_heads * head_dim;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    // Keys and values for one layer are contiguous across positions, so
+    // position t of kv head g starts at base + t * token_size + g * head_dim.
+    const float* keys = cache.key_at(layer, 0);
+    const float* values = cache.value_at(layer, 0);
+
+    Tensor out(Tensor::Shape{n_heads, head_dim});
+    [[maybe_unused]] const bool use_threads =
+        2 * n_heads * seq_len * head_dim >= kAttentionParallelMinWork;
+
+    // Each head is independent and writes only its own row of out, so heads
+    // can run on any thread in any order; the result does not depend on the
+    // thread count.
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (use_threads)
+#endif
+    for (std::size_t h = 0; h < n_heads; ++h) {
+        const std::size_t kv_head = h / heads_per_kv;
+        const float* q_h = q.data() + h * head_dim;
+        std::vector<float> scores(seq_len);
+
+        // scores[t] = q_h . k_t / sqrt(head_dim), tracking the max for softmax.
+        float max_score = -INFINITY;
+        for (std::size_t t = 0; t < seq_len; ++t) {
+            const float* k_t = keys + t * token_size + kv_head * head_dim;
+            float dot = 0.0f;
+            for (std::size_t d = 0; d < head_dim; ++d) {
+                dot += q_h[d] * k_t[d];
+            }
+            scores[t] = dot * scale;
+            if (scores[t] > max_score) {
+                max_score = scores[t];
+            }
+        }
+
+        // Softmax over t: subtract the max so exp cannot overflow, and add
+        // up the exponentials in double (seq_len can be in the thousands).
+        double sum = 0.0;
+        for (std::size_t t = 0; t < seq_len; ++t) {
+            scores[t] = std::exp(scores[t] - max_score);
+            sum += static_cast<double>(scores[t]);
+        }
+        for (std::size_t t = 0; t < seq_len; ++t) {
+            scores[t] = static_cast<float>(static_cast<double>(scores[t]) / sum);
+        }
+
+        // out_h = sum over t of weight[t] * v_t.
+        float* out_h = out.data() + h * head_dim;
+        for (std::size_t t = 0; t < seq_len; ++t) {
+            const float* v_t = values + t * token_size + kv_head * head_dim;
+            const float weight = scores[t];
+            for (std::size_t d = 0; d < head_dim; ++d) {
+                out_h[d] += weight * v_t[d];
+            }
+        }
+    }
+    return out;
+}
+
+// --- SwiGLU --------------------------------------------------------------------
+
+Tensor swiglu(const Tensor& gate, const Tensor& up) {
+    if (gate.shape() != up.shape()) {
+        throw std::invalid_argument("swiglu: shape mismatch " + shape_to_string(gate.shape()) +
+                                    " vs " + shape_to_string(up.shape()));
+    }
+    Tensor out(gate.shape());
+    for (std::size_t i = 0; i < gate.numel(); ++i) {
+        const float g = gate.data()[i];
+        const float silu_g = g / (1.0f + std::exp(-g));
+        out.data()[i] = silu_g * up.data()[i];
+    }
+    return out;
+}
+
+}  // namespace kestrel::ops

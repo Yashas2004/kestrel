@@ -49,7 +49,8 @@ add_library(kestrel
     src/version.cpp
     src/tensor.cpp
     src/ops.cpp
-    src/threading.cpp)
+    src/threading.cpp
+    src/llama_ops.cpp)
 target_include_directories(kestrel PUBLIC include)
 target_link_libraries(kestrel PRIVATE kestrel_warnings kestrel_sanitizers kestrel_native)
 
