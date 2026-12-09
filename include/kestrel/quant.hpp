@@ -1,6 +1,7 @@
 #pragma once
 
-// Q8_0 quantization (the ggml / GGUF format) and its matrix-vector kernel.
+// ggml / GGUF quantized block formats (Q8_0, Q4_0) and their matrix-vector
+// kernels.
 
 #include <cstddef>
 #include <cstdint>
@@ -32,6 +33,16 @@ struct BlockQ8_0 {
 };
 static_assert(sizeof(BlockQ8_0) == 34, "BlockQ8_0 must match ggml's 34-byte block_q8_0");
 
+// A Q4_0 block: 32 values as 4-bit q in [0, 15] with one fp16 scale d, so
+// value[i] = d * (q[i] - 8). Byte j holds element j in its low nibble and
+// element j + 16 in its high nibble. 18 bytes, ggml's block_q4_0.
+constexpr std::size_t kQ4_0BlockValues = 32;
+struct BlockQ4_0 {
+    std::uint16_t d;  // fp16 bits
+    std::uint8_t qs[kQ4_0BlockValues / 2];
+};
+static_assert(sizeof(BlockQ4_0) == 18, "BlockQ4_0 must match ggml's 18-byte block_q4_0");
+
 namespace ops {
 
 // True if the library was built with the AVX2 Q8_0 kernels, false if it
@@ -54,6 +65,16 @@ float dot_q8_0(const BlockQ8_0* x, const BlockQ8_0* y, std::size_t n_blocks);
 // and an activation x already quantized with quantize_row_q8_0. Rows are
 // split across threads.
 void matvec_q8_0(const BlockQ8_0* W, const BlockQ8_0* x, float* y, std::size_t out, std::size_t in);
+
+// Q4_0 to floats, as ggml's dequantize_row_q4_0: y = (q - 8) * d, for n
+// values (n a multiple of 32).
+void dequantize_row_q4_0(const BlockQ4_0* x, float* y, std::size_t n);
+
+// Dot product of a Q4_0 row and a Q8_0 activation, n_blocks blocks each.
+// Same arithmetic, bit for bit, as ggml's AVX2 ggml_vec_dot_q4_0_q8_0: the
+// Q4_0 block is expanded to 32 int8 values q - 8 and then multiplied exactly
+// like two Q8_0 blocks (see dot_q8_0).
+float dot_q4_0_q8_0(const BlockQ4_0* x, const BlockQ8_0* y, std::size_t n_blocks);
 
 }  // namespace ops
 }  // namespace kestrel

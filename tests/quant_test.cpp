@@ -14,6 +14,7 @@
 
 namespace {
 
+using kestrel::BlockQ4_0;
 using kestrel::BlockQ8_0;
 using kestrel::kQ8_0BlockValues;
 namespace ops = kestrel::ops;
@@ -243,6 +244,103 @@ TEST(DotQ8_0, MatchesScalarReferenceExactly) {
         const float actual = ops::dot_q8_0(x.data(), y.data(), n_blocks);
         EXPECT_EQ(bits_of(actual), bits_of(expected)) << n_blocks << " blocks";
     }
+}
+
+// Random Q4_0 blocks: every nibble value, scales in a realistic range.
+std::vector<BlockQ4_0> random_q4_0_blocks(std::size_t n_blocks, unsigned seed) {
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<int> byte(0, 255);
+    std::uniform_real_distribution<float> scale(1e-4f, 1e-1f);
+    std::vector<BlockQ4_0> blocks(n_blocks);
+    for (BlockQ4_0& block : blocks) {
+        block.d = kestrel::fp32_to_fp16(scale(rng));
+        for (std::uint8_t& q : block.qs) {
+            q = static_cast<std::uint8_t>(byte(rng));
+        }
+    }
+    return blocks;
+}
+
+// Q8_0 activations as quantize_row_q8_0 makes them (never -128).
+std::vector<BlockQ8_0> random_activation_blocks(std::size_t n_blocks, unsigned seed) {
+    const std::vector<float> values = random_floats(n_blocks * kQ8_0BlockValues, seed, 2.0f);
+    std::vector<BlockQ8_0> blocks(n_blocks);
+    ops::quantize_row_q8_0(values.data(), blocks.data(), values.size());
+    return blocks;
+}
+
+// ggml's AVX2 ggml_vec_dot_q4_0_q8_0 written out plainly: values q - 8 with
+// element j in the low nibble of byte j and element j + 16 in its high
+// nibble, then the same lane structure as reference_dot.
+float reference_dot_q4_0(const BlockQ4_0* x, const BlockQ8_0* y, std::size_t n_blocks) {
+    float lanes[8] = {};
+    for (std::size_t b = 0; b < n_blocks; ++b) {
+        int values[32];
+        for (std::size_t j = 0; j < 16; ++j) {
+            values[j] = (x[b].qs[j] & 0x0F) - 8;
+            values[j + 16] = (x[b].qs[j] >> 4) - 8;
+        }
+        const float d = kestrel::fp16_to_fp32(x[b].d) * kestrel::fp16_to_fp32(y[b].d);
+        for (std::size_t lane = 0; lane < 8; ++lane) {
+            int sum = 0;
+            for (std::size_t k = 0; k < 4; ++k) {
+                sum += values[lane * 4 + k] * y[b].qs[lane * 4 + k];
+            }
+            lanes[lane] = std::fma(d, static_cast<float>(sum), lanes[lane]);
+        }
+    }
+    const float low = (lanes[0] + lanes[4]) + (lanes[2] + lanes[6]);
+    const float high = (lanes[1] + lanes[5]) + (lanes[3] + lanes[7]);
+    return low + high;
+}
+
+TEST(Q4_0, DequantizeNibbleOrderAndOffset) {
+    BlockQ4_0 block{};
+    block.d = kestrel::fp32_to_fp16(0.5f);
+    for (std::size_t j = 0; j < 16; ++j) {
+        // element j = j (low nibble), element j + 16 = 15 - j (high nibble)
+        block.qs[j] = static_cast<std::uint8_t>(j | ((15 - j) << 4));
+    }
+    std::vector<float> values(32);
+    ops::dequantize_row_q4_0(&block, values.data(), 32);
+    for (std::size_t j = 0; j < 16; ++j) {
+        EXPECT_EQ(values[j], (static_cast<float>(j) - 8.0f) * 0.5f) << j;
+        EXPECT_EQ(values[j + 16], (7.0f - static_cast<float>(j)) * 0.5f) << j;
+    }
+}
+
+TEST(Q4_0, DotMatchesReferenceExactly) {
+    for (std::size_t n_blocks :
+         {std::size_t{0}, std::size_t{1}, std::size_t{7}, std::size_t{64}, std::size_t{176}}) {
+        const std::vector<BlockQ4_0> x = random_q4_0_blocks(n_blocks, 40);
+        const std::vector<BlockQ8_0> y = random_activation_blocks(n_blocks, 41);
+        const float expected = reference_dot_q4_0(x.data(), y.data(), n_blocks);
+        const float actual = ops::dot_q4_0_q8_0(x.data(), y.data(), n_blocks);
+        EXPECT_EQ(bits_of(actual), bits_of(expected)) << n_blocks << " blocks";
+    }
+}
+
+// Independent of the lane structure: the dot product of the dequantized
+// values, summed in double. The float result differs only by rounding:
+// each per-block scale product and fma rounds once (relative 2^-24), so the
+// bound n * FLT_EPSILON * sum |x * y| is generous.
+TEST(Q4_0, DotAgreesWithDequantizedValues) {
+    constexpr std::size_t n_blocks = 64;
+    constexpr std::size_t n = n_blocks * 32;
+    const std::vector<BlockQ4_0> x = random_q4_0_blocks(n_blocks, 42);
+    const std::vector<BlockQ8_0> y = random_activation_blocks(n_blocks, 43);
+    std::vector<float> xf(n);
+    std::vector<float> yf(n);
+    ops::dequantize_row_q4_0(x.data(), xf.data(), n);
+    ops::dequantize_row_q8_0(y.data(), yf.data(), n);
+    double exact = 0.0;
+    double sum_abs = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        exact += static_cast<double>(xf[i]) * yf[i];
+        sum_abs += std::fabs(static_cast<double>(xf[i]) * yf[i]);
+    }
+    EXPECT_NEAR(ops::dot_q4_0_q8_0(x.data(), y.data(), n_blocks), exact,
+                static_cast<double>(n) * FLT_EPSILON * sum_abs);
 }
 
 struct MatvecCase {

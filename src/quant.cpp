@@ -173,6 +173,55 @@ void dequantize_row_q8_0(const BlockQ8_0* x, float* y, std::size_t n) {
     }
 }
 
+void dequantize_row_q4_0(const BlockQ4_0* x, float* y, std::size_t n) {
+    const std::size_t blocks = n / kQ4_0BlockValues;
+    const std::size_t half = kQ4_0BlockValues / 2;
+    for (std::size_t b = 0; b < blocks; ++b) {
+        const float d = fp16_to_fp32(x[b].d);
+        for (std::size_t j = 0; j < half; ++j) {
+            const int low = (x[b].qs[j] & 0x0F) - 8;
+            const int high = (x[b].qs[j] >> 4) - 8;
+            // int * float, as ggml writes it.
+            y[b * kQ4_0BlockValues + j] = static_cast<float>(low) * d;
+            y[b * kQ4_0BlockValues + j + half] = static_cast<float>(high) * d;
+        }
+    }
+}
+
+namespace {
+
+// A Q4_0 block's 32 values q - 8, in element order.
+void unpack_q4_0(const BlockQ4_0& block, std::int8_t out[kQ4_0BlockValues]) {
+    const std::size_t half = kQ4_0BlockValues / 2;
+    for (std::size_t j = 0; j < half; ++j) {
+        out[j] = static_cast<std::int8_t>((block.qs[j] & 0x0F) - 8);
+        out[j + half] = static_cast<std::int8_t>((block.qs[j] >> 4) - 8);
+    }
+}
+
+}  // namespace
+
+// The portable version, and the reference the SIMD version must match:
+// lane j of each block is the integer sum of elements 4j..4j+3, scaled and
+// accumulated with fma, lanes added in hsum_float_8's order (as dot_q8_0).
+float dot_q4_0_q8_0(const BlockQ4_0* x, const BlockQ8_0* y, std::size_t n_blocks) {
+    float lanes[8] = {};
+    for (std::size_t b = 0; b < n_blocks; ++b) {
+        std::int8_t qx[kQ4_0BlockValues];
+        unpack_q4_0(x[b], qx);
+        const float d = fp16_to_fp32(x[b].d) * fp16_to_fp32(y[b].d);
+        for (std::size_t lane = 0; lane < 8; ++lane) {
+            int sum = 0;
+            for (std::size_t k = 0; k < 4; ++k) {
+                const std::size_t i = lane * 4 + k;
+                sum += static_cast<int>(qx[i]) * static_cast<int>(y[b].qs[i]);
+            }
+            lanes[lane] = std::fma(d, static_cast<float>(sum), lanes[lane]);
+        }
+    }
+    return hsum_lanes(lanes);
+}
+
 // Per block: 8 integer partial sums (lane j = products of bytes 4j..4j+3),
 // each converted to float and added into lane j as fma(d_x * d_y, sum, lane).
 // The lanes are added once at the end. This is exactly ggml's AVX2 kernel, so
