@@ -1,6 +1,6 @@
 #pragma once
 
-// ggml / GGUF quantized block formats (Q8_0, Q4_0, Q8_K) and their
+// ggml / GGUF quantized block formats (Q8_0, Q4_0, Q8_K, Q6_K) and their
 // matrix-vector kernels.
 
 #include <cstddef>
@@ -55,6 +55,18 @@ struct BlockQ8_K {
 };
 static_assert(sizeof(BlockQ8_K) == 292, "BlockQ8_K must match ggml's 292-byte block_q8_K");
 
+// A Q6_K super-block: 256 values as 6-bit q in [0, 63], in 16 groups of 16
+// with an int8 scale each, and one fp16 scale d: value = d * scale * (q - 32).
+// The low 4 bits of q are in ql, the high 2 in qh (see dequantize_row_q6_K
+// for the layout). 210 bytes, ggml's block_q6_K.
+struct BlockQ6_K {
+    std::uint8_t ql[kQK_K / 2];
+    std::uint8_t qh[kQK_K / 4];
+    std::int8_t scales[kQK_K / 16];
+    std::uint16_t d;  // fp16 bits
+};
+static_assert(sizeof(BlockQ6_K) == 210, "BlockQ6_K must match ggml's 210-byte block_q6_K");
+
 namespace ops {
 
 // True if the library was built with the AVX2 Q8_0 kernels, false if it
@@ -103,6 +115,25 @@ float dot_q4_0_q8_0_portable(const BlockQ4_0* x, const BlockQ8_0* y, std::size_t
 // and a Q8_0 activation x (from quantize_row_q8_0), like matvec_q8_0: 4 rows
 // per pass, rows split across threads, bit-identical to dot_q4_0_q8_0.
 void matvec_q4_0(const BlockQ4_0* W, const BlockQ8_0* x, float* y, std::size_t out, std::size_t in);
+
+// Q6_K to floats, as ggml's dequantize_row_q6_K: for n values (n a multiple
+// of 256), y = (d * scale) * (q - 32).
+void dequantize_row_q6_K(const BlockQ6_K* x, float* y, std::size_t n);
+
+// Dot product of a Q6_K row and a Q8_K activation, n_blocks super-blocks
+// each. Same arithmetic, bit for bit, as ggml's AVX2 ggml_vec_dot_q6_K_q8_K:
+// per super-block, 8 integer lane sums of q * scale * y (element i of each
+// 32-element run goes to lane i / 4), minus 32 * scale * (group sums of y),
+// then one fma with y.d * d, lanes added in hsum_float_8's order.
+float dot_q6_K_q8_K(const BlockQ6_K* x, const BlockQ8_K* y, std::size_t n_blocks);
+
+// The portable code dot_q6_K_q8_K uses without AVX2; always built for tests.
+float dot_q6_K_q8_K_portable(const BlockQ6_K* x, const BlockQ8_K* y, std::size_t n_blocks);
+
+// y[o] = dot(W[o, :], x) for Q6_K weights W [out, in] (in a multiple of 256)
+// and a Q8_K activation x (from quantize_row_q8_K). Rows are split across
+// threads in dynamic chunks, one row at a time.
+void matvec_q6_K(const BlockQ6_K* W, const BlockQ8_K* x, float* y, std::size_t out, std::size_t in);
 
 }  // namespace ops
 }  // namespace kestrel

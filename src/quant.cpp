@@ -273,6 +273,120 @@ float dot_q4_0_q8_0_portable(const BlockQ4_0* x, const BlockQ8_0* y, std::size_t
     return hsum_lanes(lanes);
 }
 
+namespace {
+
+// The 6-bit value of element 128 * half + 32 * run + i of a Q6_K block
+// (half in 0..1, run in 0..3, i in 0..31): its low 4 bits are a nibble of
+// ql, its high 2 bits a bit pair of qh.
+int q6_value(const BlockQ6_K& block, std::size_t half, std::size_t run, std::size_t i) {
+    const std::uint8_t* ql = block.ql + 64 * half;
+    const std::uint8_t h = block.qh[32 * half + i];
+    const std::uint8_t l = ql[(run % 2) * 32 + i];
+    const int low = run < 2 ? (l & 0x0F) : (l >> 4);
+    const int high = (h >> (2 * run)) & 3;
+    return low | (high << 4);
+}
+
+}  // namespace
+
+void dequantize_row_q6_K(const BlockQ6_K* x, float* y, std::size_t n) {
+    const std::size_t blocks = n / kQK_K;
+    for (std::size_t b = 0; b < blocks; ++b) {
+        const float d = fp16_to_fp32(x[b].d);
+        for (std::size_t half = 0; half < 2; ++half) {
+            for (std::size_t run = 0; run < 4; ++run) {
+                for (std::size_t i = 0; i < 32; ++i) {
+                    const int q = q6_value(x[b], half, run, i) - 32;
+                    const int scale = x[b].scales[8 * half + 2 * run + i / 16];
+                    // (d * scale) * q, the order ggml evaluates it in.
+                    y[b * kQK_K + 128 * half + 32 * run + i] =
+                        d * static_cast<float>(scale) * static_cast<float>(q);
+                }
+            }
+        }
+    }
+}
+
+// The portable version, and the reference the AVX2 version must match.
+float dot_q6_K_q8_K_portable(const BlockQ6_K* x, const BlockQ8_K* y, std::size_t n_blocks) {
+    float lanes[8] = {};
+    for (std::size_t b = 0; b < n_blocks; ++b) {
+        const float d = y[b].d * fp16_to_fp32(x[b].d);
+        int sums[8] = {};
+        for (std::size_t half = 0; half < 2; ++half) {
+            for (std::size_t run = 0; run < 4; ++run) {
+                const int scale_low = x[b].scales[8 * half + 2 * run];
+                const int scale_high = x[b].scales[8 * half + 2 * run + 1];
+                for (std::size_t i = 0; i < 32; ++i) {
+                    const int scale = i < 16 ? scale_low : scale_high;
+                    const int q = q6_value(x[b], half, run, i);
+                    sums[i / 4] += q * y[b].qs[128 * half + 32 * run + i] * scale;
+                }
+            }
+        }
+        // q - 32: the -32 part, applied once per lane from the group sums
+        // (groups 2L and 2L + 1 for lane L, as ggml pairs them).
+        for (std::size_t lane = 0; lane < 8; ++lane) {
+            const int offset = y[b].bsums[2 * lane] * x[b].scales[2 * lane] +
+                               y[b].bsums[2 * lane + 1] * x[b].scales[2 * lane + 1];
+            sums[lane] -= 32 * offset;
+            lanes[lane] = std::fma(d, static_cast<float>(sums[lane]), lanes[lane]);
+        }
+    }
+    return hsum_lanes(lanes);
+}
+
+float dot_q6_K_q8_K(const BlockQ6_K* x, const BlockQ8_K* y, std::size_t n_blocks) {
+#if defined(KESTREL_Q8_AVX2)
+    const __m256i mask2 = _mm256_set1_epi8(3);
+    const __m256i mask4 = _mm256_set1_epi8(0x0F);
+    __m256 acc = _mm256_setzero_ps();
+    for (std::size_t b = 0; b < n_blocks; ++b) {
+        const float d = y[b].d * fp16_to_fp32(x[b].d);
+        __m256i sums = _mm256_setzero_si256();
+        for (std::size_t half = 0; half < 2; ++half) {
+            const std::uint8_t* ql = x[b].ql + 64 * half;
+            const __m256i ql_first = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ql));
+            const __m256i ql_second = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ql + 32));
+            const __m256i qh =
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x[b].qh + 32 * half));
+            for (std::size_t run = 0; run < 4; ++run) {
+                // Low 4 bits: run 0/1 the low nibbles of ql's two halves, run
+                // 2/3 the high nibbles. High 2 bits: bit pair `run` of qh.
+                // (16-bit shifts are fine: the masks drop the bits that move
+                // in from the neighbouring byte.)
+                const __m256i l = run % 2 == 0 ? ql_first : ql_second;
+                const __m256i low = run < 2 ? _mm256_and_si256(l, mask4)
+                                            : _mm256_and_si256(_mm256_srli_epi16(l, 4), mask4);
+                const __m256i high =
+                    _mm256_and_si256(_mm256_srli_epi16(qh, static_cast<int>(2 * run)), mask2);
+                const __m256i q = _mm256_or_si256(low, _mm256_slli_epi16(high, 4));
+                const __m256i y8 = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i*>(y[b].qs + 128 * half + 32 * run));
+                // q in [0, 63] is maddubs' unsigned operand; a pair sums to at
+                // most 2 * 63 * 127, so int16 never saturates.
+                const __m256i pairs16 = _mm256_maddubs_epi16(q, y8);
+                const __m256i scales =
+                    _mm256_set_m128i(_mm_set1_epi16(x[b].scales[8 * half + 2 * run + 1]),
+                                     _mm_set1_epi16(x[b].scales[8 * half + 2 * run]));
+                sums = _mm256_add_epi32(sums, _mm256_madd_epi16(pairs16, scales));
+            }
+        }
+        const __m256i group_sums = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(y[b].bsums));
+        const __m256i scales16 =
+            _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(x[b].scales)));
+        const __m256i offsets = _mm256_slli_epi32(_mm256_madd_epi16(group_sums, scales16), 5);
+        sums = _mm256_sub_epi32(sums, offsets);
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sums), acc);
+    }
+    alignas(32) float lanes[8];
+    _mm256_store_ps(lanes, acc);
+    return hsum_lanes(lanes);
+#else
+    return dot_q6_K_q8_K_portable(x, y, n_blocks);
+#endif
+}
+
 // Per block: 8 integer partial sums (lane j = products of bytes 4j..4j+3),
 // each converted to float and added into lane j as fma(d_x * d_y, sum, lane).
 // The lanes are added once at the end. This is exactly ggml's AVX2 kernel, so
@@ -456,6 +570,21 @@ void matvec_rows(const WeightBlock* W, const BlockQ8_0* x, float* y, std::size_t
 void matvec_q8_0(const BlockQ8_0* W, const BlockQ8_0* x, float* y, std::size_t out,
                  std::size_t in) {
     matvec_rows(W, x, y, out, in);
+}
+
+void matvec_q6_K(const BlockQ6_K* W, const BlockQ8_K* x, float* y, std::size_t out,
+                 std::size_t in) {
+    const std::size_t blocks_per_row = in / kQK_K;
+    [[maybe_unused]] const bool use_threads = out * in >= kQ8MatvecParallelMinWork;
+    // One row at a time, dynamic chunks for the hybrid cores (see
+    // matvec_rows). Only TinyLlama Q4_0's output layer is Q6_K, so the
+    // multi-row and prefetch treatment was not applied here.
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, kRowsPerChunk) if (use_threads)
+#endif
+    for (std::size_t o = 0; o < out; ++o) {
+        y[o] = dot_q6_K_q8_K(W + o * blocks_per_row, x, blocks_per_row);
+    }
 }
 
 float dot_q4_0_q8_0(const BlockQ4_0* x, const BlockQ8_0* y, std::size_t n_blocks) {

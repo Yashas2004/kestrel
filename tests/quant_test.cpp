@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <random>
+#include <utility>
 #include <vector>
 
 #include "kestrel/ops.hpp"
@@ -15,6 +16,7 @@
 namespace {
 
 using kestrel::BlockQ4_0;
+using kestrel::BlockQ6_K;
 using kestrel::BlockQ8_0;
 using kestrel::BlockQ8_K;
 using kestrel::kQ8_0BlockValues;
@@ -417,6 +419,188 @@ TEST(Q8_K, ZeroBlockAndRoundTrip) {
             sum = 0;
         }
     }
+}
+
+// Random Q6_K blocks: every 6-bit value and every int8 scale, d realistic.
+std::vector<BlockQ6_K> random_q6_K_blocks(std::size_t n_blocks, unsigned seed) {
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<int> byte(0, 255);
+    std::uniform_real_distribution<float> scale(1e-5f, 1e-2f);
+    std::vector<BlockQ6_K> blocks(n_blocks);
+    for (BlockQ6_K& block : blocks) {
+        for (std::uint8_t& q : block.ql) {
+            q = static_cast<std::uint8_t>(byte(rng));
+        }
+        for (std::uint8_t& q : block.qh) {
+            q = static_cast<std::uint8_t>(byte(rng));
+        }
+        for (std::int8_t& sc : block.scales) {
+            sc = static_cast<std::int8_t>(byte(rng) - 128);
+        }
+        block.d = kestrel::fp32_to_fp16(scale(rng));
+    }
+    return blocks;
+}
+
+std::vector<BlockQ8_K> random_q8_K_blocks(std::size_t n_blocks, unsigned seed) {
+    const std::vector<float> values = random_floats(n_blocks * kestrel::kQK_K, seed, 2.0f);
+    std::vector<BlockQ8_K> blocks(n_blocks);
+    ops::quantize_row_q8_K(values.data(), blocks.data(), values.size());
+    return blocks;
+}
+
+// ggml's AVX2 ggml_vec_dot_q6_K_q8_K written out plainly, with the bit
+// layout taken from ggml's dequantize_row_q6_K: for each 128-value half and
+// l in 0..31, byte ql[l] holds elements l (low nibble) and l + 64 (high),
+// ql[l + 32] holds l + 32 and l + 96, and qh[l] their top 2 bits in pairs
+// 0, 2, 4, 6 for l, l + 32, l + 64, l + 96. Each element's 6-bit q (without
+// the -32) times y times its group's scale goes to lane l / 4; the -32 is
+// applied per lane from y's group sums; then one fma per lane with d.
+float reference_dot_q6_K(const BlockQ6_K* x, const BlockQ8_K* y, std::size_t n_blocks) {
+    float lanes[8] = {};
+    for (std::size_t b = 0; b < n_blocks; ++b) {
+        int sums[8] = {};
+        const std::uint8_t* ql = x[b].ql;
+        const std::uint8_t* qh = x[b].qh;
+        const std::int8_t* sc = x[b].scales;
+        const std::int8_t* q8 = y[b].qs;
+        for (std::size_t half = 0; half < 2; ++half) {
+            for (std::size_t l = 0; l < 32; ++l) {
+                const std::size_t is = l / 16;
+                const int q1 = (ql[l] & 0x0F) | (((qh[l] >> 0) & 3) << 4);
+                const int q2 = (ql[l + 32] & 0x0F) | (((qh[l] >> 2) & 3) << 4);
+                const int q3 = (ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4);
+                const int q4 = (ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4);
+                sums[l / 4] += q1 * q8[l] * sc[is] + q2 * q8[l + 32] * sc[is + 2] +
+                               q3 * q8[l + 64] * sc[is + 4] + q4 * q8[l + 96] * sc[is + 6];
+            }
+            ql += 64;
+            qh += 32;
+            sc += 8;
+            q8 += 128;
+        }
+        const float d = y[b].d * kestrel::fp16_to_fp32(x[b].d);
+        for (std::size_t lane = 0; lane < 8; ++lane) {
+            sums[lane] -= 32 * (y[b].bsums[2 * lane] * x[b].scales[2 * lane] +
+                                y[b].bsums[2 * lane + 1] * x[b].scales[2 * lane + 1]);
+            lanes[lane] = std::fma(d, static_cast<float>(sums[lane]), lanes[lane]);
+        }
+    }
+    const float low = (lanes[0] + lanes[4]) + (lanes[2] + lanes[6]);
+    const float high = (lanes[1] + lanes[5]) + (lanes[3] + lanes[7]);
+    return low + high;
+}
+
+// Element e gets 6-bit q = e % 64, so q - 32 runs over [-32, 31], and group
+// g gets scale g - 8 (group 8 has scale 0). Checks where each element's
+// bits live and which scale it takes.
+TEST(Q6_K, DequantizeLayoutScalesAndOffset) {
+    BlockQ6_K block{};
+    for (std::size_t half = 0; half < 2; ++half) {
+        for (std::size_t l = 0; l < 32; ++l) {
+            const std::size_t e = 128 * half + l;
+            const int q1 = static_cast<int>(e % 64);
+            const int q2 = static_cast<int>((e + 32) % 64);
+            const int q3 = static_cast<int>((e + 64) % 64);
+            const int q4 = static_cast<int>((e + 96) % 64);
+            block.ql[64 * half + l] = static_cast<std::uint8_t>((q1 & 15) | ((q3 & 15) << 4));
+            block.ql[64 * half + l + 32] = static_cast<std::uint8_t>((q2 & 15) | ((q4 & 15) << 4));
+            block.qh[32 * half + l] = static_cast<std::uint8_t>(
+                (q1 >> 4) | ((q2 >> 4) << 2) | ((q3 >> 4) << 4) | ((q4 >> 4) << 6));
+        }
+    }
+    for (std::size_t g = 0; g < 16; ++g) {
+        block.scales[g] = static_cast<std::int8_t>(static_cast<int>(g) - 8);
+    }
+    block.d = kestrel::fp32_to_fp16(0.25f);
+    std::vector<float> values(256);
+    ops::dequantize_row_q6_K(&block, values.data(), 256);
+    for (std::size_t e = 0; e < 256; ++e) {
+        const float scale = static_cast<float>(static_cast<int>(e / 16) - 8);
+        const float q = static_cast<float>(static_cast<int>(e % 64) - 32);
+        EXPECT_EQ(values[e], 0.25f * scale * q) << e;
+    }
+}
+
+TEST(Q6_K, DotMatchesReferenceExactly) {
+    for (std::size_t n_blocks :
+         {std::size_t{0}, std::size_t{1}, std::size_t{3}, std::size_t{8}, std::size_t{22}}) {
+        const std::vector<BlockQ6_K> x = random_q6_K_blocks(n_blocks, 60);
+        const std::vector<BlockQ8_K> y = random_q8_K_blocks(n_blocks, 61);
+        const float expected = reference_dot_q6_K(x.data(), y.data(), n_blocks);
+        EXPECT_EQ(bits_of(ops::dot_q6_K_q8_K(x.data(), y.data(), n_blocks)), bits_of(expected))
+            << n_blocks << " blocks";
+        EXPECT_EQ(bits_of(ops::dot_q6_K_q8_K_portable(x.data(), y.data(), n_blocks)),
+                  bits_of(expected))
+            << n_blocks << " blocks";
+    }
+}
+
+// The largest magnitudes everywhere (q = 63 and q = 0, scales -128 and 127,
+// y = +-127): the integer sums must not overflow or saturate anywhere.
+TEST(Q6_K, DotExtremesMatchReference) {
+    for (int pattern = 0; pattern < 4; ++pattern) {
+        BlockQ6_K x{};
+        std::memset(x.ql, pattern % 2 == 0 ? 0xFF : 0x00, sizeof(x.ql));
+        std::memset(x.qh, pattern % 2 == 0 ? 0xFF : 0x00, sizeof(x.qh));
+        for (std::size_t g = 0; g < 16; ++g) {
+            x.scales[g] = static_cast<std::int8_t>(pattern < 2 ? -128 : 127);
+        }
+        x.d = kestrel::fp32_to_fp16(1.0f);
+        std::vector<float> values(256, pattern < 2 ? -1.0f : 1.0f);
+        BlockQ8_K y{};
+        ops::quantize_row_q8_K(values.data(), &y, 256);
+        const float expected = reference_dot_q6_K(&x, &y, 1);
+        // Each lane's integer sum is exactly 32 * (q - 32) * scale * y.qs
+        // (no overflow), scaled once by the float d = y.d * x.d; the 8 equal
+        // lanes then add exactly (a sum of 8 equal floats is 8 times one).
+        const int q = pattern % 2 == 0 ? 31 : -32;
+        const int scale = pattern < 2 ? -128 : 127;
+        const float d = y.d * 1.0f;
+        EXPECT_EQ(expected, 8.0f * (d * static_cast<float>(32 * q * scale * y.qs[0]))) << pattern;
+        EXPECT_EQ(bits_of(ops::dot_q6_K_q8_K(&x, &y, 1)), bits_of(expected)) << pattern;
+    }
+}
+
+// Independent of the lane structure, as for Q4_0.
+TEST(Q6_K, DotAgreesWithDequantizedValues) {
+    constexpr std::size_t n_blocks = 8;
+    constexpr std::size_t n = n_blocks * kestrel::kQK_K;
+    const std::vector<BlockQ6_K> x = random_q6_K_blocks(n_blocks, 62);
+    const std::vector<BlockQ8_K> y = random_q8_K_blocks(n_blocks, 63);
+    std::vector<float> xf(n);
+    ops::dequantize_row_q6_K(x.data(), xf.data(), n);
+    double exact = 0.0;
+    double sum_abs = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const double yv = static_cast<double>(y[i / 256].d) * y[i / 256].qs[i % 256];
+        exact += xf[i] * yv;
+        sum_abs += std::fabs(xf[i] * yv);
+    }
+    EXPECT_NEAR(ops::dot_q6_K_q8_K(x.data(), y.data(), n_blocks), exact,
+                static_cast<double>(n) * FLT_EPSILON * sum_abs);
+}
+
+TEST(Q6_K, MatvecRowsMatchReferenceAtEveryThreadCount) {
+    const int saved = kestrel::get_num_threads();
+    for (const auto& [out, in] :
+         {std::pair<std::size_t, std::size_t>{1, 256}, {3, 512}, {257, 2048}, {130, 5632}}) {
+        const std::size_t blocks_per_row = in / kestrel::kQK_K;
+        const std::vector<BlockQ6_K> w = random_q6_K_blocks(out * blocks_per_row, 64);
+        const std::vector<BlockQ8_K> x = random_q8_K_blocks(blocks_per_row, 65);
+        for (int threads : {1, 4}) {
+            kestrel::set_num_threads(threads);
+            std::vector<float> y(out);
+            ops::matvec_q6_K(w.data(), x.data(), y.data(), out, in);
+            for (std::size_t o = 0; o < out; ++o) {
+                const float expected =
+                    reference_dot_q6_K(w.data() + o * blocks_per_row, x.data(), blocks_per_row);
+                ASSERT_EQ(bits_of(y[o]), bits_of(expected))
+                    << out << "x" << in << " row " << o << ", " << threads << " threads";
+            }
+        }
+    }
+    kestrel::set_num_threads(saved);
 }
 
 struct MatvecCase {
