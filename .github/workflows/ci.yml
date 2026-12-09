@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+# No model files exist in CI: tests that need models/ skip themselves.
+# FetchContent downloads (GoogleTest, Google Benchmark) are not cached: they
+# are two small git clones, and FetchContent keeps per-configuration build
+# output next to the sources, which makes sharing a cache between the
+# configurations below error-prone.
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Debug + ASan/UBSan
+            cmake_args: -DCMAKE_BUILD_TYPE=Debug -DKESTREL_SANITIZE=ON
+          - name: Release, native
+            cmake_args: -DCMAKE_BUILD_TYPE=Release -DKESTREL_NATIVE=ON
+          - name: Release, no OpenMP
+            cmake_args: -DCMAKE_BUILD_TYPE=Release -DKESTREL_OPENMP=OFF
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Configure
+        run: cmake -S . -B build -G Ninja ${{ matrix.cmake_args }}
+      - name: Build
+        run: cmake --build build
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+  clang-format:
+    name: clang-format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install clang-format 18
+        run: sudo apt-get update && sudo apt-get install -y clang-format-18
+      - name: Check formatting
+        run: |
+          find src include tests bench -name '*.cpp' -o -name '*.hpp' \
+            | xargs clang-format-18 --dry-run --Werror
