@@ -9,7 +9,8 @@ add_executable(kestrel_tests
     gguf_test.cpp
     quant_test.cpp
     gguf_model_test.cpp
-    sampler_test.cpp)
+    sampler_test.cpp
+    chat_test.cpp)
 target_link_libraries(kestrel_tests PRIVATE kestrel kestrel_warnings kestrel_sanitizers
     GTest::gtest_main)
 # Lets tests find models/ and tests/data/ regardless of the working directory.
