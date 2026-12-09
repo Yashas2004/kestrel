@@ -5,7 +5,8 @@ add_executable(kestrel_tests
     llama_ops_test.cpp
     model_test.cpp
     tokenizer_test.cpp
-    transformer_test.cpp)
+    transformer_test.cpp
+    gguf_test.cpp)
 target_link_libraries(kestrel_tests PRIVATE kestrel kestrel_warnings kestrel_sanitizers
     GTest::gtest_main)
 # Lets tests find models/ and tests/data/ regardless of the working directory.

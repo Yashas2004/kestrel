@@ -53,7 +53,8 @@ add_library(kestrel
     src/llama_ops.cpp
     src/model.cpp
     src/tokenizer.cpp
-    src/transformer.cpp)
+    src/transformer.cpp
+    src/gguf.cpp)
 target_include_directories(kestrel PUBLIC include)
 target_link_libraries(kestrel PRIVATE kestrel_warnings kestrel_sanitizers kestrel_native)
 
@@ -73,6 +74,10 @@ endif()
 # --- Command-line program ------------------------------------------------
 add_executable(kestrel_cli src/main.cpp)
 target_link_libraries(kestrel_cli PRIVATE kestrel kestrel_warnings kestrel_sanitizers)
+
+# --- Tools ----------------------------------------------------------------
+add_executable(gguf_dump tools/gguf_dump.cpp)
+target_link_libraries(gguf_dump PRIVATE kestrel kestrel_warnings kestrel_sanitizers)
 
 # --- Tests (GoogleTest) --------------------------------------------------
 include(FetchContent)
