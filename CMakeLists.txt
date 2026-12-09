@@ -57,7 +57,8 @@ add_library(kestrel
     src/gguf.cpp
     src/quant.cpp
     src/weights.cpp
-    src/gguf_model.cpp)
+    src/gguf_model.cpp
+    src/sampler.cpp)
 target_include_directories(kestrel PUBLIC include)
 target_link_libraries(kestrel PRIVATE kestrel_warnings kestrel_sanitizers kestrel_native)
 

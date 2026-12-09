@@ -153,16 +153,6 @@ const float* Transformer::forward(int token, std::size_t pos) {
     return logits_.data();
 }
 
-int argmax(const float* logits, std::size_t n) {
-    std::size_t best = 0;
-    for (std::size_t i = 1; i < n; ++i) {
-        if (logits[i] > logits[best]) {
-            best = i;
-        }
-    }
-    return static_cast<int>(best);
-}
-
 TopTwo top_two(const float* logits, std::size_t n) {
     TopTwo top;
     top.first = argmax(logits, n);
@@ -181,25 +171,27 @@ TopTwo top_two(const float* logits, std::size_t n) {
     return top;
 }
 
-std::vector<int> generate_greedy(Transformer& transformer, const std::vector<int>& prompt_tokens,
-                                 std::size_t steps,
-                                 const std::function<void(int prev, int next)>& on_token,
-                                 const std::vector<int>& stop_tokens) {
+std::vector<int> generate(Transformer& transformer, const std::vector<int>& prompt_tokens,
+                          std::size_t steps, Sampler& sampler,
+                          const std::function<void(int prev, int next)>& on_token,
+                          const std::vector<int>& stop_tokens) {
     if (prompt_tokens.empty()) {
-        throw std::invalid_argument("generate_greedy: need at least one prompt token");
+        throw std::invalid_argument("generate: need at least one prompt token");
+    }
+    if (sampler.vocab_size() != transformer.config().vocab_size) {
+        throw std::invalid_argument("generate: sampler and model vocab sizes differ");
     }
     const std::size_t seq_len = transformer.config().seq_len;
     if (steps == 0 || steps > seq_len) {
         steps = seq_len;
     }
-    const std::size_t vocab = transformer.config().vocab_size;
 
     std::vector<int> tokens{prompt_tokens[0]};
     int token = prompt_tokens[0];
     for (std::size_t pos = 0; pos < steps; ++pos) {
         const float* logits = transformer.forward(token, pos);
         const int next =
-            pos + 1 < prompt_tokens.size() ? prompt_tokens[pos + 1] : argmax(logits, vocab);
+            pos + 1 < prompt_tokens.size() ? prompt_tokens[pos + 1] : sampler.sample(logits);
         tokens.push_back(next);
         if (std::find(stop_tokens.begin(), stop_tokens.end(), next) != stop_tokens.end()) {
             break;
@@ -210,6 +202,14 @@ std::vector<int> generate_greedy(Transformer& transformer, const std::vector<int
         token = next;
     }
     return tokens;
+}
+
+std::vector<int> generate_greedy(Transformer& transformer, const std::vector<int>& prompt_tokens,
+                                 std::size_t steps,
+                                 const std::function<void(int prev, int next)>& on_token,
+                                 const std::vector<int>& stop_tokens) {
+    Sampler greedy(transformer.config().vocab_size);
+    return generate(transformer, prompt_tokens, steps, greedy, on_token, stop_tokens);
 }
 
 }  // namespace kestrel

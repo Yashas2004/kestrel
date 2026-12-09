@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -126,6 +127,32 @@ TEST_F(Stories15MTest, CallbackSeesEveryGeneratedToken) {
     ASSERT_EQ(tokens.size(), 9u);
     EXPECT_EQ(std::vector<int>(tokens.begin() + 1, tokens.end()), seen);
     EXPECT_EQ(tokens[1], 9038);  // forced prompt token
+}
+
+TEST_F(Stories15MTest, SampledGenerationIsReproducibleAndKeepsThePrompt) {
+    const Model model(kt::kModelPath);
+    const std::vector<int> prompt = {Tokenizer::kBos, 9038, 2501};  // "Once upon"
+    auto run = [&](std::uint64_t seed) {
+        Transformer transformer(model);
+        kestrel::Sampler sampler(model.config().vocab_size, 1.0f, 0.9f, seed);
+        return kestrel::generate(transformer, prompt, 24, sampler);
+    };
+    const std::vector<int> a = run(42);
+    ASSERT_GE(a.size(), 3u);
+    EXPECT_EQ(std::vector<int>(a.begin(), a.begin() + 3), prompt);  // forced, not sampled
+    EXPECT_EQ(run(42), a);
+    EXPECT_NE(run(7), a);
+}
+
+TEST_F(Stories15MTest, GreedySamplerMatchesGenerateGreedy) {
+    const Model model(kt::kModelPath);
+    const std::vector<int> prompt = {Tokenizer::kBos, 9038};
+    Transformer t1(model);
+    Transformer t2(model);
+    kestrel::Sampler greedy(model.config().vocab_size, 0.0f);
+    EXPECT_EQ(kestrel::generate(t1, prompt, 32, greedy), kestrel::generate_greedy(t2, prompt, 32));
+    kestrel::Sampler wrong_vocab(100, 0.0f);
+    EXPECT_THROW(kestrel::generate(t1, prompt, 4, wrong_vocab), std::invalid_argument);
 }
 
 TEST_F(Stories15MTest, ForwardRejectsBadTokenAndPosition) {

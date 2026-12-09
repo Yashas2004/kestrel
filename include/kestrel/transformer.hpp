@@ -7,6 +7,7 @@
 #include "kestrel/llama_ops.hpp"
 #include "kestrel/model.hpp"
 #include "kestrel/quant.hpp"
+#include "kestrel/sampler.hpp"  // argmax
 #include "kestrel/tensor.hpp"
 #include "kestrel/tokenizer.hpp"
 #include "kestrel/weights.hpp"
@@ -78,10 +79,6 @@ class Transformer {
     std::vector<BlockQ8_0> x_blocks_;  // quantized matvec input, max(dim, hidden_dim) / 32
 };
 
-// Index of the largest of n logits; the first one on ties (like run.c and
-// llama.cpp's greedy sampler).
-int argmax(const float* logits, std::size_t n);
-
 // The two largest logits (first index wins ties), for checking how close a
 // greedy choice was.
 struct TopTwo {
@@ -92,13 +89,12 @@ struct TopTwo {
 };
 TopTwo top_two(const float* logits, std::size_t n);
 
-// run.c's generate() loop with greedy sampling. Starting from
-// prompt_tokens[0] at position 0, it forwards one token per step; while the
-// prompt lasts the next token is the next prompt token, after that it is the
-// argmax of the logits. It stops after `steps` steps (0 or more than
-// config().seq_len means config().seq_len, as in run.c) or when the next token
-// is in `stop_tokens` (run.c stops on BOS; llama.cpp on end-of-generation
-// tokens such as EOS).
+// run.c's generate() loop. Starting from prompt_tokens[0] at position 0, it
+// forwards one token per step; while the prompt lasts the next token is the
+// next prompt token, after that sampler.sample(logits) chooses it. It stops
+// after `steps` steps (0 or more than config().seq_len means
+// config().seq_len, as in run.c) or when the next token is in `stop_tokens`
+// (run.c stops on BOS; llama.cpp on end-of-generation tokens such as EOS).
 //
 // on_token(prev, next) is called for every next token that does not stop
 // generation, right after it is chosen (transformer.logits() still holds
@@ -107,6 +103,12 @@ TopTwo top_two(const float* logits, std::size_t n);
 // Returns the token at every position: prompt_tokens[0] followed by each
 // next token, including a final stop token if that is what ended
 // generation. The number of forward() calls is the returned size minus one.
+std::vector<int> generate(Transformer& transformer, const std::vector<int>& prompt_tokens,
+                          std::size_t steps, Sampler& sampler,
+                          const std::function<void(int prev, int next)>& on_token = {},
+                          const std::vector<int>& stop_tokens = {Tokenizer::kBos});
+
+// generate() with greedy sampling (argmax).
 std::vector<int> generate_greedy(Transformer& transformer, const std::vector<int>& prompt_tokens,
                                  std::size_t steps,
                                  const std::function<void(int prev, int next)>& on_token = {},
