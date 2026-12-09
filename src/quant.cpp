@@ -108,6 +108,14 @@ float hsum_lanes(const float lanes[8]) {
 
 }  // namespace
 
+bool q8_0_uses_avx2() {
+#if defined(KESTREL_Q8_AVX2)
+    return true;
+#else
+    return false;
+#endif
+}
+
 void quantize_row_q8_0(const float* x, BlockQ8_0* y, std::size_t n) {
     const std::size_t blocks = n / kQ8_0BlockValues;
     for (std::size_t b = 0; b < blocks; ++b) {

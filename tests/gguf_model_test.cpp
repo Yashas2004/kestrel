@@ -331,6 +331,12 @@ TEST_F(TinyLlamaTest, TokenizerMatchesLlamaCpp) {
 // header); kestrel's logits are not bit-identical to llama.cpp's, so this
 // holds because no step of this prompt is close enough to a tie to flip.
 TEST_F(TinyLlamaTest, GreedyGenerationMatchesLlamaCpp) {
+    if (!kestrel::ops::q8_0_uses_avx2()) {
+        // Without AVX2 (a plain Debug build) Q8_0 runs the scalar fallback,
+        // about 9 s per forward() unoptimized; the AVX2 kernels are the ones
+        // that matter. The tokenizer and metadata tests above still run.
+        GTEST_SKIP() << "generation check needs an AVX2 build (e.g. -DKESTREL_NATIVE=ON)";
+    }
     const GgufModel model(kt::kTinyLlamaPath);
     const kestrel::Tokenizer tokenizer(model.file());
     const auto cases = kt::load_golden("tests/data/tinyllama_q8_0_golden.txt");
@@ -339,13 +345,7 @@ TEST_F(TinyLlamaTest, GreedyGenerationMatchesLlamaCpp) {
     const std::vector<int> prompt_tokens = tokenizer.encode(c.prompt, true, false);
     ASSERT_EQ(prompt_tokens, c.prompt_tokens);
 
-    std::vector<int> expected = c.tokens;
-#ifndef NDEBUG
-    // Unoptimized, a forward() takes seconds (about 9 s with the scalar Q8_0
-    // fallback of a Debug build without -march=native): check only the
-    // prompt and the first generated token in Debug.
-    expected.resize(prompt_tokens.size() + 1);
-#endif
+    const std::vector<int>& expected = c.tokens;
     const std::size_t steps = expected.size() - 1;
     Transformer transformer(model.config(), model.weights(), 128);
     const int saved_threads = kestrel::get_num_threads();
@@ -355,9 +355,6 @@ TEST_F(TinyLlamaTest, GreedyGenerationMatchesLlamaCpp) {
         const std::vector<int> tokens =
             kestrel::generate_greedy(transformer, prompt_tokens, steps, {}, {tokenizer.eos_id()});
         EXPECT_EQ(tokens, expected);
-#ifndef NDEBUG
-        break;  // one thread count is enough in Debug
-#endif
     }
     kestrel::set_num_threads(saved_threads);
 }

@@ -29,6 +29,10 @@ static_assert(sizeof(BlockQ8_0) == 34, "BlockQ8_0 must match ggml's 34-byte bloc
 
 namespace ops {
 
+// True if the library was built with the AVX2 Q8_0 kernels, false if it
+// uses the (much slower) portable scalar code.
+bool q8_0_uses_avx2();
+
 // Quantizes n floats (n a multiple of 32) into n / 32 blocks, the way ggml
 // quantizes activations on x86: per block, amax = max |x|, d = amax / 127
 // (stored as fp16), and q = round(x * (127 / amax)) with ties to even.
