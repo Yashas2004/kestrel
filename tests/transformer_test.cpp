@@ -83,6 +83,35 @@ TEST_F(Stories15MTest, GreedyGenerationMatchesLlama2c) {
     }
 }
 
+// The same golden tokens with an F16 KV cache. run.c keeps its cache in f32,
+// so this is not a bit-level comparison: it checks that rounding keys and
+// values to fp16 (relative error <= 2^-11) flips no greedy choice on these
+// prompts, as the F32 cache's last-bit differences flip none.
+TEST_F(Stories15MTest, F16KVCacheKeepsLlama2cGreedyTokens) {
+    // One thread: attention gives the same result at any thread count
+    // (tested in llama_ops_test), and 15M-parameter matvecs gain little.
+    ThreadCountGuard guard;
+    kestrel::set_num_threads(1);
+    const Model model(kt::kModelPath);
+    const Tokenizer tokenizer(kt::kTokenizerPath, model.config().vocab_size);
+    Transformer transformer(model.config(), model.weights(), 0, kestrel::ops::KVType::F16);
+    EXPECT_EQ(transformer.kv_type(), kestrel::ops::KVType::F16);
+    const Transformer f32(model);
+    EXPECT_EQ(f32.kv_type(), kestrel::ops::KVType::F32);
+    EXPECT_EQ(transformer.kv_cache_bytes() * 2, f32.kv_cache_bytes());
+
+    auto cases = kt::load_golden();
+    ASSERT_FALSE(cases.empty());
+#ifndef NDEBUG
+    cases.resize(1);  // see GreedyGenerationMatchesLlama2c
+#endif
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.prompt);
+        const std::vector<int> prompt_tokens = tokenizer.encode(c.prompt, true, false);
+        EXPECT_EQ(kestrel::generate_greedy(transformer, prompt_tokens, 64), c.tokens);
+    }
+}
+
 TEST_F(Stories15MTest, CallbackSeesEveryGeneratedToken) {
     const Model model(kt::kModelPath);
     Transformer transformer(model);

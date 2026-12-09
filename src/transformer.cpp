@@ -32,10 +32,11 @@ ModelConfig with_seq_len(ModelConfig config, std::size_t max_positions) {
 
 }  // namespace
 
-Transformer::Transformer(const ModelConfig& config, LlamaWeights weights, std::size_t max_positions)
+Transformer::Transformer(const ModelConfig& config, LlamaWeights weights, std::size_t max_positions,
+                         ops::KVType kv_type)
     : config_(with_seq_len(config, max_positions)),
       weights_(std::move(weights)),
-      cache_(config_.n_layers, config_.seq_len, config_.n_kv_heads, config_.head_dim()),
+      cache_(config_.n_layers, config_.seq_len, config_.n_kv_heads, config_.head_dim(), kv_type),
       x_(Tensor::Shape{config_.dim}),
       xb_(Tensor::Shape{config_.dim}),
       xb2_(Tensor::Shape{config_.dim}),

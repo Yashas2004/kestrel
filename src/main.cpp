@@ -48,6 +48,8 @@ void print_usage(std::FILE* out) {
                  "  --ctx N           KV cache size in positions (default: %ld, or the\n"
                  "                    model's training context if smaller)\n"
                  "  --threads N       threads for matvec and attention (default: all)\n"
+                 "  --kv-type T       KV cache element type: f32 (default) or f16 (half\n"
+                 "                    the memory; llama.cpp's default)\n"
                  "  --debug-logits    print token ids, and the top-2 logits at every\n"
                  "                    generated step, to stderr\n"
                  "  --version         print the version and exit\n",
@@ -63,6 +65,7 @@ struct Options {
     long ctx = 0;      // 0: default
     long threads = 0;  // 0: leave the default
     bool debug_logits = false;
+    kestrel::ops::KVType kv_type = kestrel::ops::KVType::F32;
 };
 
 long parse_count(const char* flag, const char* text) {
@@ -111,6 +114,16 @@ bool parse_args(int argc, char** argv, Options& options) {
             }
         } else if (arg == "--threads") {
             options.threads = parse_count("--threads", value);
+        } else if (arg == "--kv-type") {
+            const std::string_view type = value;
+            if (type == "f32") {
+                options.kv_type = kestrel::ops::KVType::F32;
+            } else if (type == "f16") {
+                options.kv_type = kestrel::ops::KVType::F16;
+            } else {
+                throw std::invalid_argument("--kv-type must be f32 or f16, got '" +
+                                            std::string(type) + "'");
+            }
         } else {
             throw std::invalid_argument("unknown option " + std::string(arg));
         }
@@ -186,10 +199,13 @@ int main(int argc, char** argv) {
                          ctx, config.seq_len);
         }
         const std::size_t bytes_per_token = kestrel::bytes_per_token(weights);
-        kestrel::Transformer transformer(config, std::move(weights), ctx);
+        kestrel::Transformer transformer(config, std::move(weights), ctx, options.kv_type);
 
         const std::vector<int> prompt_tokens = tokenizer->encode(options.prompt, true, false);
         if (options.debug_logits) {
+            std::fprintf(stderr, "kv cache: %s, %zu positions, %.1f MB\n",
+                         kestrel::ops::kv_type_name(transformer.kv_type()), ctx,
+                         static_cast<double>(transformer.kv_cache_bytes()) / 1e6);
             print_ids("prompt tokens", prompt_tokens);
         }
 

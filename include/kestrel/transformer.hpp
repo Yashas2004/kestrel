@@ -23,9 +23,11 @@ namespace kestrel {
 class Transformer {
    public:
     // `max_positions` sizes the KV cache: forward() accepts positions below
-    // it. 0 means config.seq_len. Throws std::invalid_argument if a weight's
-    // shape does not match the config.
-    Transformer(const ModelConfig& config, LlamaWeights weights, std::size_t max_positions = 0);
+    // it. 0 means config.seq_len. `kv_type` is the cache's element type (F16
+    // halves its memory, as llama.cpp's default cache does). Throws
+    // std::invalid_argument if a weight's shape does not match the config.
+    Transformer(const ModelConfig& config, LlamaWeights weights, std::size_t max_positions = 0,
+                ops::KVType kv_type = ops::KVType::F32);
 
     // A llama2.c checkpoint, with a KV cache of its full seq_len.
     explicit Transformer(const Model& model);
@@ -39,6 +41,10 @@ class Transformer {
     // cache entries of every earlier position). Throws std::out_of_range for
     // a token outside the vocabulary or pos >= config().seq_len.
     const float* forward(int token, std::size_t pos);
+
+    // The KV cache's element type and size in bytes.
+    ops::KVType kv_type() const { return cache_.type(); }
+    std::size_t kv_cache_bytes() const { return cache_.bytes(); }
 
     // The logits from the last forward() call.
     const float* logits() const { return logits_.data(); }

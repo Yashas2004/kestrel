@@ -14,6 +14,14 @@
 #   kestrel (F32 KV):   person 17.325912, girl 17.284145  (margin 0.0418)
 # kestrel matches the F32-KV run on all 64 tokens.
 #
+# kestrel with --kv-type f16 still picks " person" at step 31:
+#   kestrel (F16 KV):   person 17.294867, girl 17.258314  (margin 0.0366)
+# so there is no golden file for it. Storing K and V in fp16 moves kestrel's
+# margin by only 0.005 (rounding q to fp16 as well, as ggml's flash
+# attention does, was tried locally: margin 0.0482, still " person"). With
+# an F16 cache kestrel also differs from its own F32 run at step 62, another
+# near-tie: " but" 15.021960 vs " with" 14.956290 (F32: " with" by 0.0188).
+#
 # prompt_tokens are from llama-tokenize (BOS added, special tokens parsed;
 # this prompt has none). Format as in stories15M_golden.txt:
 #   prompt <text>
