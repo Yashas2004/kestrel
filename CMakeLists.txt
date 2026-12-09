@@ -52,3 +52,15 @@ FetchContent_MakeAvailable(googletest)
 enable_testing()
 include(GoogleTest)
 add_subdirectory(tests)
+
+# --- Benchmarks (Google Benchmark) ---------------------------------------
+# Meaningful numbers need a Release build without sanitizers, see bench/.
+FetchContent_Declare(
+    googlebenchmark
+    GIT_REPOSITORY https://github.com/google/benchmark.git
+    GIT_TAG v1.9.1)
+set(BENCHMARK_ENABLE_TESTING OFF CACHE BOOL "" FORCE)       # skip benchmark's own tests
+set(BENCHMARK_ENABLE_GTEST_TESTS OFF CACHE BOOL "" FORCE)  # ...and its gtest-based ones
+FetchContent_MakeAvailable(googlebenchmark)
+
+add_subdirectory(bench)

@@ -1,0 +1,23 @@
+CPU: 13th Gen Intel(R) Core(TM) i5-13450HX
+Build: Release (-O3 -DNDEBUG), KESTREL_SANITIZE=OFF, c++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+Ops code measured: as of 233a091 (fix: accumulate softmax/rmsnorm sums in double)
+
+2026-12-09T14:46:49+00:00
+Running ./build-release/bench/kestrel_bench
+Run on (16 X 2611.2 MHz CPU s)
+CPU Caches:
+  L1 Data 48 KiB (x8)
+  L1 Instruction 32 KiB (x8)
+  L2 Unified 1280 KiB (x8)
+  L3 Unified 20480 KiB (x1)
+Load Average: 2.44, 0.81, 0.38
+-------------------------------------------------------------------------
+Benchmark               Time             CPU   Iterations UserCounters...
+-------------------------------------------------------------------------
+BM_Matmul/64        0.021 ms        0.023 ms        31279 FLOPS=23.274G/s
+BM_Matmul/128       0.249 ms        0.271 ms         2566 FLOPS=15.4594G/s
+BM_Matmul/256        1.41 ms         1.54 ms          452 FLOPS=21.7535G/s
+BM_Matmul/512        10.2 ms         11.2 ms           60 FLOPS=24.0664G/s
+BM_Matmul/1024       99.7 ms          109 ms            6 FLOPS=19.7694G/s
+BM_Softmax            834 us          910 us          783 items_per_second=287.967M/s
+BM_Rmsnorm            154 us          168 us         4133 items_per_second=1.56243G/s
