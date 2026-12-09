@@ -1,5 +1,7 @@
 # kestrel
 
+[![CI](https://github.com/Yashas2004/kestrel/actions/workflows/ci.yml/badge.svg)](https://github.com/Yashas2004/kestrel/actions/workflows/ci.yml)
+
 kestrel is a small LLM inference engine written from scratch in C++20. It loads Llama-architecture
 models from GGUF files (F32 or Q8_0 weights) and from Karpathy's llama2.c checkpoints, memory-maps
 the weights, and generates text greedily on the CPU. The hot paths are hand-written: an AVX2/FMA
