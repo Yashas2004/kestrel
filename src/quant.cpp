@@ -184,16 +184,71 @@ float dot_q8_0(const BlockQ8_0* x, const BlockQ8_0* y, std::size_t n_blocks) {
 #endif
 }
 
+namespace {
+
+// Rows per pass of the multi-row kernel: each activation block is loaded
+// and converted once for 4 rows. 4 beat 2 on 1-thread decode.
+constexpr std::size_t kRowsPerPass = 4;
+
+// y[r] = dot_q8_0(W + r * blocks_per_row, x, blocks_per_row) for r < R, with
+// each x block loaded once for all R rows. Every row keeps its own
+// accumulator and does exactly dot_q8_0's per-block arithmetic in the same
+// order, so each y[r] is bit-identical to dot_q8_0 (and to ggml).
+template <std::size_t R>
+void dot_q8_0_rows(const BlockQ8_0* W, std::size_t blocks_per_row, const BlockQ8_0* x, float* y) {
+#if defined(KESTREL_Q8_AVX2)
+    const __m256i ones = _mm256_set1_epi16(1);
+    __m256 acc[R];
+    for (std::size_t r = 0; r < R; ++r) {
+        acc[r] = _mm256_setzero_ps();
+    }
+    for (std::size_t b = 0; b < blocks_per_row; ++b) {
+        const float dx = fp16_to_fp32(x[b].d);
+        const __m256i qx = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x[b].qs));
+        for (std::size_t r = 0; r < R; ++r) {
+            const BlockQ8_0& w = W[r * blocks_per_row + b];
+            // Same operands as dot_q8_0(w_row, x): w is its first argument,
+            // so w gives the sign and its scale comes first in the product.
+            const __m256 d = _mm256_set1_ps(fp16_to_fp32(w.d) * dx);
+            const __m256i qw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w.qs));
+            const __m256i abs_w = _mm256_sign_epi8(qw, qw);
+            const __m256i signed_x = _mm256_sign_epi8(qx, qw);
+            const __m256i pairs16 = _mm256_maddubs_epi16(abs_w, signed_x);
+            const __m256i quads32 = _mm256_madd_epi16(ones, pairs16);
+            acc[r] = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(quads32), acc[r]);
+        }
+    }
+    for (std::size_t r = 0; r < R; ++r) {
+        alignas(32) float lanes[8];
+        _mm256_store_ps(lanes, acc[r]);
+        y[r] = hsum_lanes(lanes);
+    }
+#else
+    for (std::size_t r = 0; r < R; ++r) {
+        y[r] = dot_q8_0(W + r * blocks_per_row, x, blocks_per_row);
+    }
+#endif
+}
+
+}  // namespace
+
 void matvec_q8_0(const BlockQ8_0* W, const BlockQ8_0* x, float* y, std::size_t out,
                  std::size_t in) {
     const std::size_t blocks_per_row = in / kQ8_0BlockValues;
+    const std::size_t groups = out / kRowsPerPass;
     [[maybe_unused]] const bool use_threads = out * in >= kQ8MatvecParallelMinWork;
-    // Rows in static contiguous chunks; each y[o] is written once (see the
-    // f32 matvec for why false sharing on y does not matter).
+    // Groups of kRowsPerPass rows in static contiguous chunks; each y[o] is
+    // written once (see the f32 matvec for why false sharing on y does not
+    // matter).
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if (use_threads)
 #endif
-    for (std::size_t o = 0; o < out; ++o) {
+    for (std::size_t g = 0; g < groups; ++g) {
+        const std::size_t o = g * kRowsPerPass;
+        dot_q8_0_rows<kRowsPerPass>(W + o * blocks_per_row, blocks_per_row, x, y + o);
+    }
+    // The last out % kRowsPerPass rows, one at a time.
+    for (std::size_t o = groups * kRowsPerPass; o < out; ++o) {
         y[o] = dot_q8_0(W + o * blocks_per_row, x, blocks_per_row);
     }
 }
