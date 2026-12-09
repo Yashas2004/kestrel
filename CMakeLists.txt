@@ -52,7 +52,8 @@ add_library(kestrel
     src/threading.cpp
     src/llama_ops.cpp
     src/model.cpp
-    src/tokenizer.cpp)
+    src/tokenizer.cpp
+    src/transformer.cpp)
 target_include_directories(kestrel PUBLIC include)
 target_link_libraries(kestrel PRIVATE kestrel_warnings kestrel_sanitizers kestrel_native)
 

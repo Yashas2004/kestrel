@@ -559,12 +559,16 @@ float dot(const float* __restrict__ a, const float* __restrict__ b, std::size_t 
 
 }  // namespace
 
+void add(const float* a, const float* b, float* out, std::size_t n) {
+    for (std::size_t i = 0; i < n; ++i) {
+        out[i] = a[i] + b[i];
+    }
+}
+
 Tensor add(const Tensor& a, const Tensor& b) {
     require_same_shape("add", a, b);
     Tensor out(a.shape());
-    for (std::size_t i = 0; i < a.numel(); ++i) {
-        out.data()[i] = a.data()[i] + b.data()[i];
-    }
+    add(a.data(), b.data(), out.data(), a.numel());
     return out;
 }
 
@@ -630,6 +634,17 @@ Tensor matmul(const Tensor& a, const Tensor& b) {
 #endif
 }
 
+// matvec threads at a much smaller size than matmul (64^3). In a decode
+// loop, matvec calls come back to back, so libgomp's worker threads are
+// still spin-waiting from the previous call and join a new parallel region
+// in well under a microsecond; the "starting a team costs microseconds"
+// argument behind kParallelMinWork does not apply. Measured on stories15M
+// (288x288 and 768x288 matrices, 83K-221K multiply-adds) at 6 threads:
+// threshold 64^3 gave 531 tok/s, 32Ki gave 783, 8Ki gave 776; 1 thread was
+// unchanged. A coarse sweep on one model, so a starting point, not a tuned
+// value.
+constexpr std::size_t kMatvecParallelMinWork = 32 * 1024;
+
 void matvec(const float* W, const float* x, float* y, std::size_t out, std::size_t in) {
     // Each thread takes a contiguous range of output rows (schedule(static)).
     // Unlike the column-chunk gemv, a row's result is written to y exactly
@@ -638,7 +653,7 @@ void matvec(const float* W, const float* x, float* y, std::size_t out, std::size
     // handful of times per call, so false sharing costs nothing measurable.
     // static (not dynamic) is fine: every row is the same amount of work, and
     // with no reuse between rows there is nothing for a smarter split to gain.
-    [[maybe_unused]] const bool use_threads = out * in >= kParallelMinWork;
+    [[maybe_unused]] const bool use_threads = out * in >= kMatvecParallelMinWork;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if (use_threads)
 #endif
@@ -697,6 +712,23 @@ Tensor softmax(const Tensor& x) {
     return out;
 }
 
+void rmsnorm(const float* x, const float* weight, float* out, std::size_t dim, float eps) {
+    // Accumulate in double for the same reason as softmax.
+    double sum_squares = 0.0;
+    for (std::size_t i = 0; i < dim; ++i) {
+        const double v = static_cast<double>(x[i]);
+        sum_squares += v * v;
+    }
+    const double mean_square = sum_squares / static_cast<double>(dim);
+    const float inv_rms =
+        static_cast<float>(1.0 / std::sqrt(mean_square + static_cast<double>(eps)));
+
+    // Every x[i] is read before out[i] is written, so out may be x.
+    for (std::size_t i = 0; i < dim; ++i) {
+        out[i] = x[i] * inv_rms * weight[i];
+    }
+}
+
 Tensor rmsnorm(const Tensor& x, const Tensor& weight, float eps) {
     require_ndim("rmsnorm", "x", x, 2);
     require_ndim("rmsnorm", "weight", weight, 1);
@@ -710,22 +742,7 @@ Tensor rmsnorm(const Tensor& x, const Tensor& weight, float eps) {
 
     Tensor out(x.shape());
     for (std::size_t r = 0; r < rows; ++r) {
-        const float* in_row = x.data() + r * dim;
-        float* out_row = out.data() + r * dim;
-
-        // Accumulate in double for the same reason as softmax.
-        double sum_squares = 0.0;
-        for (std::size_t i = 0; i < dim; ++i) {
-            const double v = static_cast<double>(in_row[i]);
-            sum_squares += v * v;
-        }
-        const double mean_square = sum_squares / static_cast<double>(dim);
-        const float inv_rms =
-            static_cast<float>(1.0 / std::sqrt(mean_square + static_cast<double>(eps)));
-
-        for (std::size_t i = 0; i < dim; ++i) {
-            out_row[i] = in_row[i] * inv_rms * weight.data()[i];
-        }
+        rmsnorm(x.data() + r * dim, weight.data(), out.data() + r * dim, dim, eps);
     }
     return out;
 }

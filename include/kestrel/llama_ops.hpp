@@ -66,7 +66,15 @@ class KVCache {
 Tensor attention(const Tensor& q, const KVCache& cache, std::size_t layer, std::size_t pos,
                  std::size_t n_kv_heads);
 
+// Same, writing into `out`, which must already be [n_heads, head_dim]. Does
+// not allocate once each thread's score buffer has grown to pos + 1 floats.
+void attention(const Tensor& q, const KVCache& cache, std::size_t layer, std::size_t pos,
+               std::size_t n_kv_heads, Tensor& out);
+
 // SwiGLU gate: silu(gate) * up, elementwise. Shapes must match exactly.
 Tensor swiglu(const Tensor& gate, const Tensor& up);
+
+// Raw-array version: out[i] = silu(gate[i]) * up[i] for i < n. out may be gate.
+void swiglu(const float* gate, const float* up, float* out, std::size_t n);
 
 }  // namespace kestrel::ops

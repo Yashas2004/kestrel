@@ -12,6 +12,9 @@ namespace kestrel::ops {
 // Elementwise a + b. Shapes must match exactly (no broadcasting).
 Tensor add(const Tensor& a, const Tensor& b);
 
+// Raw-array version: out[i] = a[i] + b[i] for i < n. out may be a or b.
+void add(const float* a, const float* b, float* out, std::size_t n);
+
 // Elementwise a * b. Shapes must match exactly (no broadcasting).
 Tensor mul(const Tensor& a, const Tensor& b);
 
@@ -46,6 +49,10 @@ Tensor softmax(const Tensor& x);
 // RMS normalization of each row of x ([rows, dim]), scaled by weight ([dim]):
 //   out[r][i] = x[r][i] / sqrt(mean(x[r]^2) + eps) * weight[i]
 Tensor rmsnorm(const Tensor& x, const Tensor& weight, float eps = 1e-5f);
+
+// Raw-array version for one row of length dim. Writes out and allocates
+// nothing; out may be x (normalizing in place).
+void rmsnorm(const float* x, const float* weight, float* out, std::size_t dim, float eps = 1e-5f);
 
 // Elementwise SiLU (a.k.a. swish): x * sigmoid(x).
 Tensor silu(const Tensor& x);

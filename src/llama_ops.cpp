@@ -131,8 +131,8 @@ Tensor KVCache::read_values(std::size_t layer, std::size_t pos) const {
 
 // --- Attention -----------------------------------------------------------------
 
-Tensor attention(const Tensor& q, const KVCache& cache, std::size_t layer, std::size_t pos,
-                 std::size_t n_kv_heads) {
+void attention(const Tensor& q, const KVCache& cache, std::size_t layer, std::size_t pos,
+               std::size_t n_kv_heads, Tensor& out) {
     if (n_kv_heads != cache.n_kv_heads()) {
         throw std::invalid_argument("attention: n_kv_heads " + std::to_string(n_kv_heads) +
                                     " does not match the cache's " +
@@ -149,18 +149,24 @@ Tensor attention(const Tensor& q, const KVCache& cache, std::size_t layer, std::
                                     " must be a multiple of n_kv_heads " +
                                     std::to_string(n_kv_heads));
     }
+    if (out.shape() != Tensor::Shape{n_heads, head_dim}) {
+        throw std::invalid_argument("attention: out must be " +
+                                    shape_to_string(Tensor::Shape{n_heads, head_dim}) + ", got " +
+                                    shape_to_string(out.shape()));
+    }
     cache.key_at(layer, pos);  // bounds check for layer and pos before going parallel
 
     const std::size_t heads_per_kv = n_heads / n_kv_heads;
     const std::size_t seq_len = pos + 1;
     const std::size_t token_size = n_kv_heads * head_dim;
-    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    // Divide by sqrt(head_dim) rather than multiply by its reciprocal: the
+    // two round differently in the last bit, and dividing matches llama2.c.
+    const float sqrt_head_dim = std::sqrt(static_cast<float>(head_dim));
     // Keys and values for one layer are contiguous across positions, so
     // position t of kv head g starts at base + t * token_size + g * head_dim.
     const float* keys = cache.key_at(layer, 0);
     const float* values = cache.value_at(layer, 0);
 
-    Tensor out(Tensor::Shape{n_heads, head_dim});
     [[maybe_unused]] const bool use_threads =
         2 * n_heads * seq_len * head_dim >= kAttentionParallelMinWork;
 
@@ -173,7 +179,13 @@ Tensor attention(const Tensor& q, const KVCache& cache, std::size_t layer, std::
     for (std::size_t h = 0; h < n_heads; ++h) {
         const std::size_t kv_head = h / heads_per_kv;
         const float* q_h = q.data() + h * head_dim;
-        std::vector<float> scores(seq_len);
+        // Per-thread score buffer, reused across calls (it only grows), so
+        // steady-state decoding does not allocate. Inside the parallel loop
+        // thread_local is each worker's own buffer, which is what we want.
+        thread_local std::vector<float> scores;
+        if (scores.size() < seq_len) {
+            scores.resize(seq_len);
+        }
 
         // scores[t] = q_h . k_t / sqrt(head_dim), tracking the max for softmax.
         float max_score = -INFINITY;
@@ -183,7 +195,7 @@ Tensor attention(const Tensor& q, const KVCache& cache, std::size_t layer, std::
             for (std::size_t d = 0; d < head_dim; ++d) {
                 dot += q_h[d] * k_t[d];
             }
-            scores[t] = dot * scale;
+            scores[t] = dot / sqrt_head_dim;
             if (scores[t] > max_score) {
                 max_score = scores[t];
             }
@@ -202,6 +214,9 @@ Tensor attention(const Tensor& q, const KVCache& cache, std::size_t layer, std::
 
         // out_h = sum over t of weight[t] * v_t.
         float* out_h = out.data() + h * head_dim;
+        for (std::size_t d = 0; d < head_dim; ++d) {
+            out_h[d] = 0.0f;
+        }
         for (std::size_t t = 0; t < seq_len; ++t) {
             const float* v_t = values + t * token_size + kv_head * head_dim;
             const float weight = scores[t];
@@ -210,10 +225,29 @@ Tensor attention(const Tensor& q, const KVCache& cache, std::size_t layer, std::
             }
         }
     }
+}
+
+Tensor attention(const Tensor& q, const KVCache& cache, std::size_t layer, std::size_t pos,
+                 std::size_t n_kv_heads) {
+    if (q.ndim() != 2) {
+        throw std::invalid_argument("attention: q must be 2D, got " + shape_to_string(q.shape()));
+    }
+    Tensor out(Tensor::Shape{q.shape()[0], cache.head_dim()});
+    attention(q, cache, layer, pos, n_kv_heads, out);
     return out;
 }
 
 // --- SwiGLU --------------------------------------------------------------------
+
+void swiglu(const float* gate, const float* up, float* out, std::size_t n) {
+    for (std::size_t i = 0; i < n; ++i) {
+        const float g = gate[i];
+        // silu(g) = g * sigmoid(g), written as llama2.c does (multiply by the
+        // reciprocal) so the rounding matches.
+        const float silu_g = g * (1.0f / (1.0f + std::exp(-g)));
+        out[i] = silu_g * up[i];
+    }
+}
 
 Tensor swiglu(const Tensor& gate, const Tensor& up) {
     if (gate.shape() != up.shape()) {
@@ -221,11 +255,7 @@ Tensor swiglu(const Tensor& gate, const Tensor& up) {
                                     " vs " + shape_to_string(up.shape()));
     }
     Tensor out(gate.shape());
-    for (std::size_t i = 0; i < gate.numel(); ++i) {
-        const float g = gate.data()[i];
-        const float silu_g = g / (1.0f + std::exp(-g));
-        out.data()[i] = silu_g * up.data()[i];
-    }
+    swiglu(gate.data(), up.data(), out.data(), gate.numel());
     return out;
 }
 
