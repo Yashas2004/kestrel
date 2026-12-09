@@ -204,7 +204,7 @@ void unpack_q4_0(const BlockQ4_0& block, std::int8_t out[kQ4_0BlockValues]) {
 // The portable version, and the reference the SIMD version must match:
 // lane j of each block is the integer sum of elements 4j..4j+3, scaled and
 // accumulated with fma, lanes added in hsum_float_8's order (as dot_q8_0).
-float dot_q4_0_q8_0(const BlockQ4_0* x, const BlockQ8_0* y, std::size_t n_blocks) {
+float dot_q4_0_q8_0_portable(const BlockQ4_0* x, const BlockQ8_0* y, std::size_t n_blocks) {
     float lanes[8] = {};
     for (std::size_t b = 0; b < n_blocks; ++b) {
         std::int8_t qx[kQ4_0BlockValues];
@@ -269,26 +269,85 @@ float dot_q8_0(const BlockQ8_0* x, const BlockQ8_0* y, std::size_t n_blocks) {
 
 namespace {
 
-// Rows per pass of the multi-row kernel: each activation block is loaded
+// One row's dot product (row tails, and the build without AVX2).
+float dot_one_row(const BlockQ8_0* w, const BlockQ8_0* x, std::size_t n_blocks) {
+    return dot_q8_0(w, x, n_blocks);
+}
+float dot_one_row(const BlockQ4_0* w, const BlockQ8_0* x, std::size_t n_blocks) {
+    return dot_q4_0_q8_0(w, x, n_blocks);
+}
+
+// Rows per pass of the multi-row kernels: each activation block is loaded
 // and converted once for 4 rows. 4 beat 2 (docs/bench/10-q8_0-multirow.txt).
 constexpr std::size_t kRowsPerPass = 4;
 
-// Software prefetch distance, in blocks, along each row's weights. With 4
-// row streams per thread the hardware prefetcher alone falls behind; 8
-// blocks (272 bytes) ahead measured best of 4, 8 and 16.
-constexpr std::size_t kPrefetchBlocks = 8;
+// Software prefetch distance along each row's weights. With 4 row streams
+// per thread the hardware prefetcher alone falls behind; for Q8_0, 8 blocks
+// (272 bytes) ahead measured best of 4, 8 and 16. Q4_0 uses the same
+// distance in bytes (15 of its 18-byte blocks); that was not tuned.
+constexpr std::size_t kPrefetchBytes = 8 * sizeof(BlockQ8_0);
 
-// Rows per dynamically scheduled chunk (see matvec_q8_0).
+// Rows per dynamically scheduled chunk (see matvec_rows).
 constexpr std::size_t kRowsPerChunk = 64;
 
-// y[r] = dot_q8_0(W + r * blocks_per_row, x, blocks_per_row) for r < R, with
-// each x block loaded once for all R rows. Every row keeps its own
-// accumulator and does exactly dot_q8_0's per-block arithmetic in the same
-// order, so each y[r] is bit-identical to dot_q8_0 (and to ggml).
-template <std::size_t R>
-void dot_q8_0_rows(const BlockQ8_0* W, std::size_t blocks_per_row, const BlockQ8_0* x, float* y) {
 #if defined(KESTREL_Q8_AVX2)
+// Prefetches the byte kPrefetchBytes after `block`. The address may lie past
+// the end of W, where a prefetch is harmless (it never faults); it is
+// computed as an integer because forming such a pointer would be undefined
+// behaviour.
+inline void prefetch_ahead(const void* block) {
+    const std::uintptr_t ahead = reinterpret_cast<std::uintptr_t>(block) + kPrefetchBytes;
+    _mm_prefetch(reinterpret_cast<const char*>(ahead), _MM_HINT_T0);
+}
+
+// ggml's mul_sum_i8_pairs_float plus the fma that follows it: the 32 int8
+// products w[i] * x[i] summed in 8 lanes of 4 consecutive elements, then
+// acc += d * lanes. maddubs multiplies unsigned by signed bytes, so |w| is
+// the unsigned operand and w's sign moves onto x (the "sign trick"); each
+// int16 is a sum of two products of magnitude <= 128 * 127, so it never
+// saturates as long as x is never -128 (activations from quantize_row_q8_0
+// never are).
+inline __m256 fma_block(__m256 d, __m256i qw, __m256i qx, __m256 acc) {
     const __m256i ones = _mm256_set1_epi16(1);
+    const __m256i abs_w = _mm256_sign_epi8(qw, qw);
+    const __m256i signed_x = _mm256_sign_epi8(qx, qw);
+    const __m256i pairs16 = _mm256_maddubs_epi16(abs_w, signed_x);  // 16 x (2 products)
+    const __m256i quads32 = _mm256_madd_epi16(ones, pairs16);       // 8 x (4 products)
+    return _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(quads32), acc);
+}
+
+// A Q8_0 weight block's 32 int8 values.
+inline __m256i load_values(const BlockQ8_0& w) {
+    return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w.qs));
+}
+
+// A Q4_0 weight block's 32 values q - 8 as int8, in element order: ggml's
+// bytes_from_nibbles_32 (low nibbles in the low 16 bytes, high nibbles in
+// the high 16), then minus 8.
+inline __m256i load_values(const BlockQ4_0& w) {
+    const __m128i packed = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w.qs));
+    const __m256i both = _mm256_set_m128i(_mm_srli_epi16(packed, 4), packed);
+    const __m256i nibbles = _mm256_and_si256(both, _mm256_set1_epi8(0x0F));
+    return _mm256_sub_epi8(nibbles, _mm256_set1_epi8(8));
+}
+
+inline void store_sums(const __m256* acc, std::size_t count, float* y) {
+    for (std::size_t r = 0; r < count; ++r) {
+        alignas(32) float lanes[8];
+        _mm256_store_ps(lanes, acc[r]);
+        y[r] = hsum_lanes(lanes);
+    }
+}
+#endif
+
+// y[r] = dot(W + r * blocks_per_row, x) for r < R, for Q8_0 or Q4_0 weights
+// and a Q8_0 activation, with each x block loaded once for all R rows. Every
+// row keeps its own accumulator and does exactly the single-row kernel's
+// per-block arithmetic in the same order, so each y[r] is bit-identical to
+// dot_q8_0 / dot_q4_0_q8_0 (and to ggml).
+template <std::size_t R, typename WeightBlock>
+void dot_rows(const WeightBlock* W, std::size_t blocks_per_row, const BlockQ8_0* x, float* y) {
+#if defined(KESTREL_Q8_AVX2)
     __m256 acc[R];
     for (std::size_t r = 0; r < R; ++r) {
         acc[r] = _mm256_setzero_ps();
@@ -297,63 +356,70 @@ void dot_q8_0_rows(const BlockQ8_0* W, std::size_t blocks_per_row, const BlockQ8
         const float dx = fp16_to_fp32(x[b].d);
         const __m256i qx = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x[b].qs));
         for (std::size_t r = 0; r < R; ++r) {
-            const BlockQ8_0& w = W[r * blocks_per_row + b];
-            // The address may lie past the end of W, where a prefetch is
-            // harmless (it never faults); it is computed as an integer because
-            // forming such a pointer would be undefined behaviour.
-            const std::uintptr_t ahead =
-                reinterpret_cast<std::uintptr_t>(&w) + kPrefetchBlocks * sizeof(BlockQ8_0);
-            _mm_prefetch(reinterpret_cast<const char*>(ahead), _MM_HINT_T0);
-            // Same operands as dot_q8_0(w_row, x): w is its first argument,
-            // so w gives the sign and its scale comes first in the product.
+            const WeightBlock& w = W[r * blocks_per_row + b];
+            prefetch_ahead(&w);
+            // The weight's scale comes first in the product, as in ggml.
             const __m256 d = _mm256_set1_ps(fp16_to_fp32(w.d) * dx);
-            const __m256i qw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w.qs));
-            const __m256i abs_w = _mm256_sign_epi8(qw, qw);
-            const __m256i signed_x = _mm256_sign_epi8(qx, qw);
-            const __m256i pairs16 = _mm256_maddubs_epi16(abs_w, signed_x);
-            const __m256i quads32 = _mm256_madd_epi16(ones, pairs16);
-            acc[r] = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(quads32), acc[r]);
+            acc[r] = fma_block(d, load_values(w), qx, acc[r]);
         }
     }
-    for (std::size_t r = 0; r < R; ++r) {
-        alignas(32) float lanes[8];
-        _mm256_store_ps(lanes, acc[r]);
-        y[r] = hsum_lanes(lanes);
-    }
+    store_sums(acc, R, y);
 #else
     for (std::size_t r = 0; r < R; ++r) {
-        y[r] = dot_q8_0(W + r * blocks_per_row, x, blocks_per_row);
+        y[r] = dot_one_row(W + r * blocks_per_row, x, blocks_per_row);
     }
 #endif
 }
 
-}  // namespace
-
-void matvec_q8_0(const BlockQ8_0* W, const BlockQ8_0* x, float* y, std::size_t out,
+// Groups of kRowsPerPass rows, handed out dynamically in chunks of
+// kRowsPerChunk rows; the last out % kRowsPerPass rows one at a time.
+//
+// Dynamic, not static, chunks: static equal chunks were 7-10% slower at 6
+// threads, because this CPU mixes P and E cores (and WSL2 does not pin
+// threads), so equal shares finish at different times and everyone waits for
+// the slowest. 64-row chunks (~140 KB of Q8_0 weights for 2048-wide rows)
+// keep the per-chunk atomic negligible and beat 128-row chunks. Every y[o] is
+// computed the same way whichever thread runs it, so results stay identical
+// across thread counts.
+template <typename WeightBlock>
+void matvec_rows(const WeightBlock* W, const BlockQ8_0* x, float* y, std::size_t out,
                  std::size_t in) {
     const std::size_t blocks_per_row = in / kQ8_0BlockValues;
     const std::size_t groups = out / kRowsPerPass;
     [[maybe_unused]] const bool use_threads = out * in >= kQ8MatvecParallelMinWork;
-    // Groups of kRowsPerPass rows, handed out dynamically in chunks of
-    // kRowsPerChunk rows. Static equal chunks were 7-10% slower at 6 threads:
-    // this CPU mixes P and E cores (and WSL2 does not pin threads), so equal
-    // shares finish at different times and everyone waits for the slowest.
-    // 64-row chunks (~140 KB of weights for TinyLlama's 2048-wide rows) keep
-    // the per-chunk atomic negligible and beat 128-row chunks. Every y[o] is
-    // computed the same way whichever thread runs it, so results stay
-    // identical across thread counts.
     [[maybe_unused]] constexpr std::size_t kChunkGroups = kRowsPerChunk / kRowsPerPass;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, kChunkGroups) if (use_threads)
 #endif
     for (std::size_t g = 0; g < groups; ++g) {
         const std::size_t o = g * kRowsPerPass;
-        dot_q8_0_rows<kRowsPerPass>(W + o * blocks_per_row, blocks_per_row, x, y + o);
+        dot_rows<kRowsPerPass>(W + o * blocks_per_row, blocks_per_row, x, y + o);
     }
-    // The last out % kRowsPerPass rows, one at a time.
     for (std::size_t o = groups * kRowsPerPass; o < out; ++o) {
-        y[o] = dot_q8_0(W + o * blocks_per_row, x, blocks_per_row);
+        y[o] = dot_one_row(W + o * blocks_per_row, x, blocks_per_row);
     }
+}
+
+}  // namespace
+
+void matvec_q8_0(const BlockQ8_0* W, const BlockQ8_0* x, float* y, std::size_t out,
+                 std::size_t in) {
+    matvec_rows(W, x, y, out, in);
+}
+
+float dot_q4_0_q8_0(const BlockQ4_0* x, const BlockQ8_0* y, std::size_t n_blocks) {
+#if defined(KESTREL_Q8_AVX2)
+    float result = 0.0f;
+    dot_rows<1>(x, n_blocks, y, &result);
+    return result;
+#else
+    return dot_q4_0_q8_0_portable(x, y, n_blocks);
+#endif
+}
+
+void matvec_q4_0(const BlockQ4_0* W, const BlockQ8_0* x, float* y, std::size_t out,
+                 std::size_t in) {
+    matvec_rows(W, x, y, out, in);
 }
 
 }  // namespace ops

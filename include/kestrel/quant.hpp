@@ -76,5 +76,14 @@ void dequantize_row_q4_0(const BlockQ4_0* x, float* y, std::size_t n);
 // like two Q8_0 blocks (see dot_q8_0).
 float dot_q4_0_q8_0(const BlockQ4_0* x, const BlockQ8_0* y, std::size_t n_blocks);
 
+// The portable code dot_q4_0_q8_0 uses without AVX2; always built, so tests
+// can check the AVX2 kernel against it.
+float dot_q4_0_q8_0_portable(const BlockQ4_0* x, const BlockQ8_0* y, std::size_t n_blocks);
+
+// y[o] = dot(W[o, :], x) for Q4_0 weights W [out, in] (in a multiple of 32)
+// and a Q8_0 activation x (from quantize_row_q8_0), like matvec_q8_0: 4 rows
+// per pass, rows split across threads, bit-identical to dot_q4_0_q8_0.
+void matvec_q4_0(const BlockQ4_0* W, const BlockQ8_0* x, float* y, std::size_t out, std::size_t in);
+
 }  // namespace ops
 }  // namespace kestrel

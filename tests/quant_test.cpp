@@ -343,6 +343,19 @@ TEST(Q4_0, DotAgreesWithDequantizedValues) {
                 static_cast<double>(n) * FLT_EPSILON * sum_abs);
 }
 
+// In AVX2 builds this compares the SIMD kernel with the portable code;
+// without AVX2 both are the portable code.
+TEST(Q4_0, DotMatchesPortableExactly) {
+    for (std::size_t n_blocks :
+         {std::size_t{1}, std::size_t{5}, std::size_t{64}, std::size_t{176}}) {
+        const std::vector<BlockQ4_0> x = random_q4_0_blocks(n_blocks, 44);
+        const std::vector<BlockQ8_0> y = random_activation_blocks(n_blocks, 45);
+        EXPECT_EQ(bits_of(ops::dot_q4_0_q8_0(x.data(), y.data(), n_blocks)),
+                  bits_of(ops::dot_q4_0_q8_0_portable(x.data(), y.data(), n_blocks)))
+            << n_blocks << " blocks";
+    }
+}
+
 struct MatvecCase {
     std::size_t out;
     std::size_t in;
@@ -423,6 +436,29 @@ TEST_P(MatvecQ8_0Test, IdenticalAcrossThreadCounts) {
             reference_dot(w.data() + o * (in / kQ8_0BlockValues), x.data(), in / kQ8_0BlockValues);
         ASSERT_EQ(bits_of(y_one[o]), bits_of(expected)) << "row " << o;
     }
+}
+
+// Every row of matvec_q4_0 (4-row passes, row tails, any thread count)
+// equals the plain reference bit for bit.
+TEST_P(MatvecQ8_0Test, Q4_0RowsMatchReferenceAtEveryThreadCount) {
+    const auto [out, in] = GetParam();
+    const std::size_t blocks_per_row = in / 32;
+    const std::vector<BlockQ4_0> w = random_q4_0_blocks(out * blocks_per_row, 46);
+    const std::vector<BlockQ8_0> x = random_activation_blocks(blocks_per_row, 47);
+
+    const int saved = kestrel::get_num_threads();
+    for (int threads : {1, 4}) {
+        kestrel::set_num_threads(threads);
+        std::vector<float> y(out);
+        ops::matvec_q4_0(w.data(), x.data(), y.data(), out, in);
+        for (std::size_t o = 0; o < out; ++o) {
+            const float expected =
+                reference_dot_q4_0(w.data() + o * blocks_per_row, x.data(), blocks_per_row);
+            ASSERT_EQ(bits_of(y[o]), bits_of(expected))
+                << "row " << o << ", " << threads << " threads";
+        }
+    }
+    kestrel::set_num_threads(saved);
 }
 
 INSTANTIATE_TEST_SUITE_P(Shapes, MatvecQ8_0Test,
