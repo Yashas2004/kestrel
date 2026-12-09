@@ -1,0 +1,63 @@
+CPU: 13th Gen Intel(R) Core(TM) i5-13450HX (6 P-cores w/ HT + 4 E-cores = 16 threads; WSL2 reports 8x2)
+Build: Release (-O3 -DNDEBUG -march=native), OpenMP, KESTREL_SANITIZE=OFF, c++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+Goal: close the Q8_0 matvec gap to llama.cpp while staying bit-identical to ggml's vec_dot_q8_0_q8_0.
+Bit-exactness, after every change: tests DotQ8_0.* and MatvecQ8_0Test.IdenticalAcrossThreadCounts (every row
+of matvec_q8_0 == scalar reference, shapes with row tails), plus a scratch program linked against libggml-cpu:
+2000 random dot rows and 1999 matvec rows (out = 1..101, every tail), 0 mismatches.
+
+Method. Each variant is a separate binary; variants run interleaved, round after round, on the same machine
+state, because 6-thread numbers on this WSL2 laptop swing by 10-20% between runs (the Windows host schedules
+threads across P and E cores). Matvec: BM_MatvecQ8_0 (weights cycled past L3, docs/bench/08), median of 5
+repetitions per round, then median over rounds. Decode: kestrel_cli --model tinyllama Q8_0 --prompt "Once upon
+a time" --steps 68 --threads T, decode tok/s over 63 steps (docs/bench/09), median over rounds.
+GB/s = 1099.4 MB of weights per token x tok/s; % of the 58.5 GB/s read ceiling (STREAM, 6 threads).
+llama.cpp 279ba5e: llama-simple -n 64, same prompt, "eval time" (63 runs), n_threads = T, stock settings.
+
+== Final table: each change on top of the previous one (3 interleaved rounds, median) ==
+TinyLlama decode            1 thread                        6 threads
+  baseline (8e0c079)        13.50 tok/s  14.8 GB/s  25%     40.88 tok/s  44.9 GB/s  77%
+  + multi-row R=4           14.99        16.5       28%     40.42        44.4       76%
+  + prefetch 8 blocks       17.29        19.0       32%     41.56        45.7       78%
+  + dynamic 64-row chunks   17.77        19.5       33%     43.81        48.2       82%
+  llama.cpp                 14.57        16.0       27%     47.67        52.4       90%
+  (runs: base 1T 13.50 12.94 14.03, 6T 40.88 39.60 41.93; final 1T 18.02 17.77 17.42, 6T 44.32 43.55 43.81;
+   llama.cpp 1T 13.92 14.57 15.28, 6T 47.43 47.67 48.30)
+
+BM_MatvecQ8_0 GB/s          [2048,5632] 1T  6T      [32000,2048] 1T  6T
+  baseline                  13.70           47.33   14.02            47.40
+  + multi-row R=4           19.87           51.18   15.85            45.97
+  + prefetch 8              22.84           54.03   18.21            49.03
+  + dynamic 64-row chunks   22.89           56.73   18.28            53.57
+
+Result: 1 thread is now 22% faster than llama.cpp (the kernel is compute-bound there and multi-row removes
+work); 6 threads went from 86% to 92% of llama.cpp (77% -> 82% of the read ceiling).
+
+== Experiments and what was kept ==
+1. Rows per pass (static schedule, no prefetch; 3 rounds). KEPT R=4, REJECTED R=2.
+                     decode 1T  decode 6T  MV[2048,5632] 1T/6T  MV[32000,2048] 1T/6T
+   base              13.41      39.68      15.92 / 46.63        15.55 / 47.30
+   R=1 (template)    13.53      41.55      15.55 / 45.95        15.97 / 48.66
+   R=2               13.64      36.19      18.54 / 52.01        15.09 / 47.06
+   R=4               16.29      37.80      22.77 / 45.36        17.09 / 44.70
+   R=4 is the clear 1-thread win. At 6 threads all four are within the run-to-run spread (R=4's three
+   decode runs: 39.41 37.80 32.26); R=4 alone does not help there, it is kept for 1 thread and because the
+   next two changes build on it. Per row the work is the same as before; what is saved is the x block load
+   and its fp16 conversion, shared by 4 rows. The sign trick moves the weight's sign onto x, so the signed
+   x vector is still per row.
+2. Software prefetch along each of the 4 row streams (R=4, static; 5 rounds). KEPT 8 blocks (272 bytes).
+                     decode 1T  decode 6T  MV[2048,5632] 1T/6T  MV[32000,2048] 1T/6T
+   off               16.19      37.87      23.10 / 51.45        18.09 / 46.05
+   4 blocks          17.02      38.33      23.47 / 50.96        18.78 / 47.26
+   8 blocks          17.75      39.75      25.08 / 51.49        19.33 / 47.89
+   16 blocks         17.24      39.26      25.29 / 52.31        19.19 / 47.68
+   REJECTED 4 and 16 (8 is best or tied everywhere). The 1-thread gain is outside the run spread (all five
+   8-block runs beat all five 'off' runs); at 6 threads it is +2-5%, smaller than the spread.
+3. Work split at 6 threads (R=4, prefetch 8; 5 rounds). KEPT dynamic with 64-row chunks.
+                     decode 6T  MV[2048,5632] 6T  MV[32000,2048] 6T
+   static            39.35      50.98             47.67
+   dynamic, 64 rows  42.02      55.86             51.33
+   dynamic, 128 rows 40.52      54.88             50.97
+   REJECTED static and 128-row chunks. With equal static shares the slowest thread (on an E-core, or
+   descheduled by the host) sets the finish time; 64-row chunks let the fast threads take more. Note: the
+   256-row K/V projections are only 4 chunks of 64 rows, so 2 of 6 threads idle there; smaller chunks for
+   small matrices were not tried (outside the 64-128 range asked for).

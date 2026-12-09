@@ -187,13 +187,16 @@ float dot_q8_0(const BlockQ8_0* x, const BlockQ8_0* y, std::size_t n_blocks) {
 namespace {
 
 // Rows per pass of the multi-row kernel: each activation block is loaded
-// and converted once for 4 rows. 4 beat 2 on 1-thread decode.
+// and converted once for 4 rows. 4 beat 2 (docs/bench/10-q8_0-multirow.txt).
 constexpr std::size_t kRowsPerPass = 4;
 
 // Software prefetch distance, in blocks, along each row's weights. With 4
 // row streams per thread the hardware prefetcher alone falls behind; 8
 // blocks (272 bytes) ahead measured best of 4, 8 and 16.
 constexpr std::size_t kPrefetchBlocks = 8;
+
+// Rows per dynamically scheduled chunk (see matvec_q8_0).
+constexpr std::size_t kRowsPerChunk = 64;
 
 // y[r] = dot_q8_0(W + r * blocks_per_row, x, blocks_per_row) for r < R, with
 // each x block loaded once for all R rows. Every row keeps its own
@@ -248,11 +251,17 @@ void matvec_q8_0(const BlockQ8_0* W, const BlockQ8_0* x, float* y, std::size_t o
     const std::size_t blocks_per_row = in / kQ8_0BlockValues;
     const std::size_t groups = out / kRowsPerPass;
     [[maybe_unused]] const bool use_threads = out * in >= kQ8MatvecParallelMinWork;
-    // Groups of kRowsPerPass rows in static contiguous chunks; each y[o] is
-    // written once (see the f32 matvec for why false sharing on y does not
-    // matter).
+    // Groups of kRowsPerPass rows, handed out dynamically in chunks of
+    // kRowsPerChunk rows. Static equal chunks were 7-10% slower at 6 threads:
+    // this CPU mixes P and E cores (and WSL2 does not pin threads), so equal
+    // shares finish at different times and everyone waits for the slowest.
+    // 64-row chunks (~140 KB of weights for TinyLlama's 2048-wide rows) keep
+    // the per-chunk atomic negligible and beat 128-row chunks. Every y[o] is
+    // computed the same way whichever thread runs it, so results stay
+    // identical across thread counts.
+    [[maybe_unused]] constexpr std::size_t kChunkGroups = kRowsPerChunk / kRowsPerPass;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (use_threads)
+#pragma omp parallel for schedule(dynamic, kChunkGroups) if (use_threads)
 #endif
     for (std::size_t g = 0; g < groups; ++g) {
         const std::size_t o = g * kRowsPerPass;
