@@ -203,6 +203,78 @@ At 1 thread kestrel is faster: its Q8_0 kernel does the same arithmetic as ggml'
 share each activation block and the weights are prefetched. At 6 threads llama.cpp gets closer to
 the memory ceiling.
 
+## Architecture
+
+### Source layout
+
+| Files | Contents |
+|---|---|
+| `include/kestrel/`, `src/` | the library (`libkestrel`) |
+| `tensor` | owning n-d float tensor with shape and strides (tests, activations) |
+| `ops` | add/mul, softmax, RMSNorm, SiLU; packed AVX2/FMA matmul; f32 matvec and GEMV |
+| `quant` | fp16 conversion; Q8_0 quantize/dequantize, dot product and multi-row matvec |
+| `llama_ops` | RoPE, KV cache, grouped-query attention, SwiGLU |
+| `model` | mmap wrapper; llama2.c checkpoint loader |
+| `gguf`, `gguf_model` | GGUF v3 parser; Llama model from GGUF metadata and tensors |
+| `weights` | format-neutral weight views (`Matrix`: F32 or Q8_0, `LlamaWeights`) |
+| `tokenizer` | SentencePiece-style BPE, from llama2.c's `tokenizer.bin` or GGUF metadata |
+| `transformer` | the forward pass and greedy generation |
+| `src/main.cpp` | `kestrel_cli` |
+| `tools/` | `download_models.sh`, `gguf_dump` |
+| `tests/`, `bench/` | GoogleTest suites with golden data; Google Benchmark kernels |
+
+### One decode step
+
+`Transformer::forward(token, pos)` for the next position:
+
+1. The token's embedding row becomes the residual stream `x` (dequantized if Q8_0).
+2. For each layer:
+   - RMSNorm of `x`; quantize it to Q8_0 once (if any weight is Q8_0); q, k, v = three matvecs.
+   - RoPE on q and k; store k, v in the KV cache at `pos`.
+   - Attention over positions 0..pos, heads in parallel, with each KV head shared by a group of
+     query heads; output matvec; add to `x`.
+   - RMSNorm; quantize once; gate and up matvecs; SwiGLU; quantize; down matvec; add to `x`.
+3. Final RMSNorm, then the output matvec gives the logits; generation takes the argmax.
+
+The same pass runs llama2.c and GGUF models: loaders produce weight views, and each matrix
+dispatches to the f32 or the Q8_0 matvec.
+
+### Design decisions
+
+- **Weights are memory-mapped, never copied.** Loaders validate every size and offset, then hand
+  out pointers into the mapping, so loading is near-instant and the page cache is shared.
+- **Matrices are [out, in] and multiplied as row dot products.** This is how both file formats
+  store them. Each output is one contiguous dot product: no transpose, no reduction across
+  threads, and results that do not depend on the thread count. (The earlier column-chunk GEMV
+  reached 72% of the bandwidth ceiling; row-dot reached 91-98%.)
+- **Activations are quantized to Q8_0, as ggml does.** A Q8_0 matrix multiplies the Q8_0 version
+  of its input, so the inner loop is an int8 dot product. Each input is quantized once and shared
+  by every matrix that reads it (q/k/v, gate/up).
+- **Bit-exact with ggml where it matters.** The Q8_0 kernels keep ggml's operation order, even
+  when a faster order exists (two accumulators was measured and rejected), so disagreements with
+  llama.cpp come from elsewhere and can be explained.
+- **No allocation in the decode loop.** Activation buffers and the KV cache are allocated once;
+  matmul packing buffers are thread-local and grow-only. Allocating them per call made a
+  one-thread N=512 matmul 18% slower (111 vs 136 GFLOP/s,
+  [05](docs/bench/05-2d-split-gemv.txt) vs [06](docs/bench/06-regression.txt)).
+- **Dynamic scheduling for hybrid cores.** Q8_0 matvec rows are handed out in 64-row chunks, so
+  threads on fast P-cores take more work instead of waiting for a thread on an E-core (+7-10% at
+  6 threads over equal static shares). Small matvecs stay on one thread, because waking OpenMP
+  workers costs more than the work.
+
+## Limitations and roadmap
+
+- **Q4_0 / K-quants.** Only F32 and Q8_0 weights; F16 and smaller quantizations are refused with
+  a clear error.
+- **Batched prefill.** Prompts are fed one token at a time. The packed matmul (89% of single-core
+  peak) is benchmarked but not yet used: prefill as one matmul per weight would use it.
+- **Sampling.** Greedy only: no temperature, top-k, top-p or repetition penalty.
+- **F16 KV cache.** The cache is f32, twice the memory of llama.cpp's default. An F16 option
+  would halve it, and would remove the main known source of disagreement with stock llama.cpp
+  (the step-31 near-tie above).
+- **Chat template.** Prompts are raw text: no chat template, and special-token text is not parsed.
+- Llama architecture only; Linux x86-64 only; AVX2 for speed.
+
 ## License
 
 MIT, see [LICENSE](LICENSE).
