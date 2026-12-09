@@ -301,7 +301,8 @@ const TypeTraits* ggml_traits(GgmlType type) {
 }
 
 bool is_supported(GgmlType type) {
-    return type == GgmlType::F32 || type == GgmlType::F16 || type == GgmlType::Q8_0;
+    return type == GgmlType::F32 || type == GgmlType::F16 || type == GgmlType::Q8_0 ||
+           type == GgmlType::Q4_0 || type == GgmlType::Q6_K;
 }
 
 std::uint64_t checked_mul(std::uint64_t a, std::uint64_t b, const std::string& what) {
@@ -565,7 +566,7 @@ const GgufTensor& GgufFile::tensor(const std::string& name) const {
     const GgufTensor& t = tensors_[it->second];
     if (!is_supported(t.type)) {
         throw format_error("tensor '" + name + "' has type " + ggml_type_name(t.type) +
-                           "; kestrel supports only F32, F16 and Q8_0");
+                           "; kestrel supports only F32, F16, Q8_0, Q4_0 and Q6_K");
     }
     return t;
 }

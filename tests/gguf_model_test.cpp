@@ -222,7 +222,7 @@ TEST(GgufModel, RejectsUnsupportedOrInconsistentFiles) {
     expect_error(shape, "blk.0.attn_k.weight");
     TinyLlama f16_matrix;
     f16_matrix.f16_tensor = "blk.0.attn_q.weight";
-    expect_error(f16_matrix, "F32 or Q8_0");
+    expect_error(f16_matrix, "is F16; weight matrices must be");
     TinyLlama f16_norm;
     f16_norm.f16_tensor = "output_norm.weight";
     expect_error(f16_norm, "must be F32");
@@ -388,6 +388,65 @@ TEST_F(TinyLlamaTest, GenerationStopsAtEos) {
               0);
     // Every token but the stop token was reported to the callback.
     EXPECT_EQ(streamed, std::vector<int>(tokens.begin() + 1, tokens.end() - 1));
+}
+
+class TinyLlamaQ4_0Test : public ::testing::Test {
+   protected:
+    void SetUp() override {
+        if (!std::filesystem::exists(kt::kTinyLlamaQ4_0Path)) {
+            GTEST_SKIP() << "missing " << kt::kTinyLlamaQ4_0Path
+                         << " (run tools/download_models.sh)";
+        }
+    }
+};
+
+TEST_F(TinyLlamaQ4_0Test, WeightTypesPerTensor) {
+    const GgufModel model(kt::kTinyLlamaQ4_0Path);
+    const kestrel::LlamaWeights& w = model.weights();
+    EXPECT_EQ(w.token_embedding.type, WeightType::Q4_0);
+    EXPECT_EQ(w.output.type, WeightType::Q6_K);
+    for (const kestrel::LayerMatrices& l : w.layers) {
+        for (const kestrel::Matrix* m :
+             {&l.wq, &l.wk, &l.wv, &l.wo, &l.w_gate, &l.w_down, &l.w_up}) {
+            EXPECT_EQ(m->type, WeightType::Q4_0);
+        }
+    }
+    // Every byte of every matrix: the file's tensor sizes.
+    EXPECT_EQ(kestrel::matrix_bytes(w.token_embedding),
+              model.file().tensor("token_embd.weight").bytes);
+    EXPECT_EQ(kestrel::matrix_bytes(w.output), model.file().tensor("output.weight").bytes);
+    EXPECT_EQ(kestrel::matrix_bytes(w.layers[0].w_down),
+              model.file().tensor("blk.0.ffn_down.weight").bytes);
+}
+
+// llama.cpp's tokens, up to the near-tie described in the golden file's
+// header; see GreedyGenerationMatchesLlamaCpp above.
+TEST_F(TinyLlamaQ4_0Test, GreedyGenerationMatchesLlamaCpp) {
+    if (!kestrel::ops::q8_0_uses_avx2()) {
+        GTEST_SKIP() << "generation check needs an AVX2 build (e.g. -DKESTREL_NATIVE=ON)";
+    }
+    const GgufModel model(kt::kTinyLlamaQ4_0Path);
+    const kestrel::Tokenizer tokenizer(model.file());
+    const auto cases = kt::load_golden("tests/data/tinyllama_q4_0_golden.txt");
+    ASSERT_EQ(cases.size(), 1u);
+    const kt::GoldenCase& c = cases[0];
+    const std::vector<int> prompt_tokens = tokenizer.encode(c.prompt, true, false);
+    ASSERT_EQ(prompt_tokens, c.prompt_tokens);
+    ASSERT_GT(c.match_steps, 0u);
+
+    // Positions run: the prompt's, then one per generated token to match.
+    const std::size_t steps = prompt_tokens.size() + c.match_steps - 1;
+    const std::vector<int> expected(c.tokens.begin(), c.tokens.begin() + steps + 1);
+    Transformer transformer(model.config(), model.weights(), 128);
+    const int saved_threads = kestrel::get_num_threads();
+    for (int threads : {1, saved_threads}) {
+        SCOPED_TRACE("threads " + std::to_string(threads));
+        kestrel::set_num_threads(threads);
+        const std::vector<int> tokens =
+            kestrel::generate_greedy(transformer, prompt_tokens, steps, {}, {tokenizer.eos_id()});
+        EXPECT_EQ(tokens, expected);
+    }
+    kestrel::set_num_threads(saved_threads);
 }
 
 }  // namespace

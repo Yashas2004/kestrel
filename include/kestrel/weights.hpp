@@ -10,11 +10,11 @@
 
 namespace kestrel {
 
-enum class WeightType { F32, Q8_0 };
+enum class WeightType { F32, Q8_0, Q4_0, Q6_K };
 
 // A row-major matrix [rows, cols] (= [out, in] for a matvec) that lives in
-// someone else's memory, usually a memory-mapped model file. For Q8_0 each
-// row is cols / 32 blocks.
+// someone else's memory, usually a memory-mapped model file. A quantized row
+// is cols / 32 blocks (Q8_0, Q4_0) or cols / 256 super-blocks (Q6_K).
 struct Matrix {
     WeightType type = WeightType::F32;
     const void* data = nullptr;
@@ -23,8 +23,13 @@ struct Matrix {
 
     const float* f32() const { return static_cast<const float*>(data); }
     const BlockQ8_0* q8_0() const { return static_cast<const BlockQ8_0*>(data); }
+    const BlockQ4_0* q4_0() const { return static_cast<const BlockQ4_0*>(data); }
+    const BlockQ6_K* q6_K() const { return static_cast<const BlockQ6_K*>(data); }
 
-    // Writes row `r` as cols floats (dequantizing Q8_0 rows).
+    // Values per block of this type (1 for F32).
+    std::size_t block_values() const;
+
+    // Writes row `r` as cols floats (dequantizing quantized rows).
     void row(std::size_t r, float* out) const;
 };
 
@@ -48,7 +53,8 @@ struct LlamaWeights {
     Matrix output;                       // [vocab, dim]
 };
 
-// Bytes of a matrix's data (34 bytes per 32 values for Q8_0).
+// Bytes of a matrix's data (34 bytes per 32 values for Q8_0, 18 for Q4_0,
+// 210 per 256 for Q6_K).
 std::size_t matrix_bytes(const Matrix& m);
 
 // Weight bytes one decode step reads: every matrix and norm once, but only

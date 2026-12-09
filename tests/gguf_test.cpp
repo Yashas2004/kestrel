@@ -256,15 +256,20 @@ TEST(Gguf, RejectsMalformedFiles) {
 
 TEST(Gguf, ListsButRefusesUnsupportedTensorTypes) {
     GgufBuilder b;
-    b.tensor("q4", GgmlType::Q4_0, {32}, std::string(18, '\0'))
+    b.tensor("q4k", GgmlType::Q4_K, {256}, std::string(144, '\0'))
+        .tensor("q4", GgmlType::Q4_0, {32}, std::string(18, '\0'))
+        .tensor("q6k", GgmlType::Q6_K, {256}, std::string(210, '\0'))
         .tensor("ok", GgmlType::F32, {1}, floats({1}));
     const GgufFile f(write_file("unsupported.gguf", b.bytes()));
-    ASSERT_EQ(f.tensors().size(), 2u);
-    EXPECT_EQ(f.tensors()[0].type, GgmlType::Q4_0);
-    EXPECT_EQ(f.tensors()[0].bytes, 18u);
-    EXPECT_TRUE(f.has_tensor("q4"));
-    EXPECT_THROW(f.tensor("q4"), std::runtime_error);
+    ASSERT_EQ(f.tensors().size(), 4u);
+    EXPECT_EQ(f.tensors()[0].type, GgmlType::Q4_K);
+    EXPECT_EQ(f.tensors()[0].bytes, 144u);
+    EXPECT_EQ(f.tensors()[2].bytes, 210u);
+    EXPECT_TRUE(f.has_tensor("q4k"));
+    EXPECT_THROW(f.tensor("q4k"), std::runtime_error);
     EXPECT_THROW(f.tensor("missing"), std::runtime_error);
+    EXPECT_NO_THROW(f.tensor("q4"));
+    EXPECT_NO_THROW(f.tensor("q6k"));
     EXPECT_NO_THROW(f.tensor("ok"));
     EXPECT_STREQ(kestrel::ggml_type_name(GgmlType::Q6_K), "Q6_K");
 }

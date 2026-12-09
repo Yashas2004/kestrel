@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <functional>
+#include <initializer_list>
 #include <vector>
 
 #include "kestrel/llama_ops.hpp"
@@ -16,9 +17,10 @@ namespace kestrel {
 
 // Runs a Llama model one token at a time (run.c's forward(), which is also
 // what llama.cpp computes for the "llama" architecture). Weight matrices may
-// be F32 or Q8_0, each independently; a Q8_0 matrix multiplies the Q8_0
-// quantization of its input, as ggml does. All activation buffers and the KV
-// cache are allocated once, in the constructor; forward() does not allocate.
+// be F32, Q8_0, Q4_0 or Q6_K, each independently. As in ggml, a Q8_0 or Q4_0
+// matrix multiplies the Q8_0 quantization of its input, a Q6_K matrix the
+// Q8_K quantization. All activation buffers and the KV cache are allocated
+// once, in the constructor; forward() does not allocate.
 //
 // The weights' memory (the Model or GgufModel) must outlive the Transformer.
 class Transformer {
@@ -51,32 +53,36 @@ class Transformer {
     const float* logits() const { return logits_.data(); }
 
    private:
-    // A matvec input: the floats, and their Q8_0 blocks if any weight is Q8_0.
+    // A matvec input: the floats, and their Q8_0 / Q8_K blocks when one of
+    // the matrices it feeds needs them.
     struct Activation {
         const float* values = nullptr;
-        const BlockQ8_0* blocks = nullptr;
+        const BlockQ8_0* q8_0 = nullptr;
+        const BlockQ8_K* q8_K = nullptr;
     };
 
-    // Quantizes x (n floats) into the one shared block buffer when needed,
-    // so the returned Activation is valid until the next prepare() call.
-    Activation prepare(const float* x, std::size_t n);
+    // Quantizes x (n floats) into the shared block buffers, to whichever
+    // formats the `consumers` (the matrices x is about to multiply) need.
+    // The returned Activation is valid until the next prepare() call.
+    Activation prepare(const float* x, std::size_t n,
+                       std::initializer_list<const Matrix*> consumers);
     static void matvec(const Matrix& w, const Activation& x, float* y);
 
     ModelConfig config_;
     LlamaWeights weights_;
-    bool any_q8_0_ = false;
     ops::KVCache cache_;
-    Tensor x_;                         // [dim] residual stream
-    Tensor xb_;                        // [dim] normalized input / branch output
-    Tensor xb2_;                       // [dim] attention output projection
-    Tensor q_;                         // [n_heads, head_dim]
-    Tensor k_;                         // [n_kv_heads, head_dim]
-    Tensor v_;                         // [n_kv_heads, head_dim]
-    Tensor attn_out_;                  // [n_heads, head_dim]
-    Tensor hb_;                        // [hidden_dim] FFN gate, then silu(gate) * up
-    Tensor hb2_;                       // [hidden_dim] FFN up
-    Tensor logits_;                    // [vocab_size]
-    std::vector<BlockQ8_0> x_blocks_;  // quantized matvec input, max(dim, hidden_dim) / 32
+    Tensor x_;                       // [dim] residual stream
+    Tensor xb_;                      // [dim] normalized input / branch output
+    Tensor xb2_;                     // [dim] attention output projection
+    Tensor q_;                       // [n_heads, head_dim]
+    Tensor k_;                       // [n_kv_heads, head_dim]
+    Tensor v_;                       // [n_kv_heads, head_dim]
+    Tensor attn_out_;                // [n_heads, head_dim]
+    Tensor hb_;                      // [hidden_dim] FFN gate, then silu(gate) * up
+    Tensor hb2_;                     // [hidden_dim] FFN up
+    Tensor logits_;                  // [vocab_size]
+    std::vector<BlockQ8_0> x_q8_0_;  // quantized matvec input, max(dim, hidden_dim) / 32
+    std::vector<BlockQ8_K> x_q8_K_;  // the same for Q6_K weights, max(dim, hidden_dim) / 256
 };
 
 // The two largest logits (first index wins ties), for checking how close a

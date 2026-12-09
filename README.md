@@ -3,13 +3,14 @@
 [![CI](https://github.com/Yashas2004/kestrel/actions/workflows/ci.yml/badge.svg)](https://github.com/Yashas2004/kestrel/actions/workflows/ci.yml)
 
 kestrel is a small LLM inference engine written from scratch in C++20. It loads Llama-architecture
-models from GGUF files (F32 or Q8_0 weights) and from Karpathy's llama2.c checkpoints, memory-maps
-the weights, and generates text on the CPU: greedily, by temperature and top-p sampling, or as an
-interactive chat with the model's chat template. The hot paths are hand-written: an AVX2/FMA
-packed matmul micro-kernel, row-dot matvecs for decode, and Q8_0 kernels that quantize activations
-and match ggml bit for bit, all parallelized with OpenMP. Its output is checked token for token
-against llama2.c and llama.cpp. There are no dependencies beyond the C++ standard library and OpenMP
-(GoogleTest and Google Benchmark are fetched for tests and benchmarks).
+models from GGUF files (F32, Q8_0, Q4_0 or Q6_K weights) and from Karpathy's llama2.c checkpoints,
+memory-maps the weights, and generates text on the CPU: greedily, by temperature and top-p
+sampling, or as an interactive chat with the model's chat template. The hot paths are hand-written:
+an AVX2/FMA packed matmul micro-kernel, row-dot matvecs for decode, and quantized kernels (Q8_0,
+Q4_0, Q6_K) that quantize activations and match ggml bit for bit, all parallelized with OpenMP. Its
+output is checked token for token against llama2.c and llama.cpp. There are no dependencies beyond
+the C++ standard library and OpenMP (GoogleTest and Google Benchmark are fetched for tests and
+benchmarks).
 
 ## Build
 
@@ -34,10 +35,11 @@ timed.
 
 ## Quick start
 
-`tools/download_models.sh` downloads the models into `models/` (gitignored, about 1.2 GB):
+`tools/download_models.sh` downloads the models into `models/` (gitignored, about 1.8 GB):
 
 - `stories15M.bin` and `tokenizer.bin`, a tiny story model in llama2.c format;
-- `tinyllama-1.1b-chat-v1.0.Q8_0.gguf`, TinyLlama 1.1B Chat in GGUF Q8_0.
+- `tinyllama-1.1b-chat-v1.0.Q8_0.gguf` and `.Q4_0.gguf`, TinyLlama 1.1B Chat in GGUF Q8_0 and
+  Q4_0.
 
 It also clones and builds the two reference implementations into `tools/ref/` (gitignored, used
 only for verification): llama2.c and llama.cpp (CPU, Release).
@@ -188,12 +190,41 @@ random rows and 1,999 matvec rows (every row-tail case of the 4-row kernel): 0 b
 In the repository, tests check the SIMD kernels bit for bit against a plain scalar reference, and
 check that results are identical at every thread count.
 
+**TinyLlama 1.1B Q4_0 vs llama.cpp.** The Q4_0 file stores every layer matrix and the token
+embedding as Q4_0 and only `output.weight` as Q6_K. Q4_0 weights multiply Q8_0 activations; Q6_K
+weights multiply Q8_K activations (one float scale and 16 group sums per 256 values), as in ggml.
+The same local program against `libggml-cpu` found 0 bit differences in Q4_0 dequantization
+(5.5M values), the Q4_0 x Q8_0 dot product (2,000 rows) and matvec (1,999 rows), Q8_K
+quantization (22,980 blocks, 7,660 with exact .5 ties), and Q6_K dequantization (5.9M values),
+dot product (2,000 rows) and matvec (33,999 rows). Q8_K quantization only matched once
+`src/quant.cpp` was built with `-ffp-contract=off`: GCC fuses `iscale * x + 12582912.f` into an FMA
+even in ISO C++ mode, which skips a rounding ggml's C code does and changes ties.
+
+By default llama.cpp repacks Q4_0 matrices for its own 8x8 GEMV kernels, which round differently;
+with repacking off (`use_extra_bufts = false`) decode runs exactly the ggml kernels above. All three
+llama.cpp runs (no repack, repack, stock F16 KV cache) give the same 64 tokens. kestrel matches
+the first 41 generated tokens, then takes the other side of a near-tie after "...decided to take
+her to the park":
+
+| step 41 | top-1 logit | runner-up | margin |
+|---|---|---|---|
+| llama.cpp, F32 KV cache, no repack | . 16.7808 | for 16.7654 | 0.0155 |
+| llama.cpp, F32 KV cache, repack | . 16.7557 | for 16.7347 | 0.0210 |
+| llama.cpp, F16 KV cache (stock) | . 16.7754 | for 16.7514 | 0.0240 |
+| kestrel (F32 KV cache) | for 16.7779 | . 16.7200 | 0.0578 |
+
+The weight kernels agree exactly, so the gap comes from the f32 operations (RMSNorm, RoPE,
+softmax, SiLU, attention), which move the top logit by 0.022 in the median over steps 0-40, as
+much as for Q8_0 (0.024). That is more than llama.cpp's own margin here. Feeding llama.cpp the prompt
+one token at a time instead of as a batch changes no logit. The golden test checks the 41
+matching tokens ([tests/data/tinyllama_q4_0_golden.txt](tests/data/tinyllama_q4_0_golden.txt)).
+
 **Golden-token tests.** `ctest` runs the stories15M cases at 1 thread and at all threads, the
 three seeded sampling cases against run.c's tokens, the chat-template ids against llama-tokenize,
-and the TinyLlama case: tokenizer ids always, and all 64 generated tokens (plus a chat reply that
-must stop at EOS) whenever the AVX2 kernels are built in (skipped in a plain Debug build, where the
-scalar fallback would take minutes). Tests
-that need a model skip cleanly when `models/` is empty.
+and the TinyLlama cases: tokenizer ids and weight types always, and the generated tokens (all 64
+for Q8_0 plus a chat reply that must stop at EOS, the 41 before the near-tie for Q4_0) whenever
+the AVX2 kernels are built in (skipped in a plain Debug build, where the scalar fallback would take
+minutes). Tests that need a model skip cleanly when `models/` is empty.
 
 **Build configurations.** All 130 tests pass in four configurations:
 
@@ -281,11 +312,11 @@ the memory ceiling.
 | `include/kestrel/`, `src/` | the library (`libkestrel`) |
 | `tensor` | owning n-d float tensor with shape and strides (tests, activations) |
 | `ops` | add/mul, softmax, RMSNorm, SiLU; packed AVX2/FMA matmul; f32 matvec and GEMV |
-| `quant` | fp16 conversion; Q8_0 quantize/dequantize, dot product and multi-row matvec |
+| `quant` | fp16 conversion; Q8_0/Q8_K activations; Q8_0, Q4_0, Q6_K dequantize, dot product, matvec |
 | `llama_ops` | RoPE, KV cache, grouped-query attention, SwiGLU |
 | `model` | mmap wrapper; llama2.c checkpoint loader |
 | `gguf`, `gguf_model` | GGUF v3 parser; Llama model from GGUF metadata and tensors |
-| `weights` | format-neutral weight views (`Matrix`: F32 or Q8_0, `LlamaWeights`) |
+| `weights` | format-neutral weight views (`Matrix`: F32, Q8_0, Q4_0 or Q6_K, `LlamaWeights`) |
 | `tokenizer` | SentencePiece-style BPE, from llama2.c's `tokenizer.bin` or GGUF metadata |
 | `transformer` | the forward pass and the generation loop |
 | `sampler` | run.c's RNG and sampler: greedy, temperature, top-p |
@@ -298,9 +329,10 @@ the memory ceiling.
 
 `Transformer::forward(token, pos)` for the next position:
 
-1. The token's embedding row becomes the residual stream `x` (dequantized if Q8_0).
+1. The token's embedding row becomes the residual stream `x` (dequantized if quantized).
 2. For each layer:
-   - RMSNorm of `x`; quantize it to Q8_0 once (if any weight is Q8_0); q, k, v = three matvecs.
+   - RMSNorm of `x`; quantize it once, to Q8_0 for Q8_0/Q4_0 weights or Q8_K for Q6_K weights
+     (only the formats the next matrices need); q, k, v = three matvecs.
    - RoPE on q and k; store k, v in the KV cache at `pos`.
    - Attention over positions 0..pos, heads in parallel, with each KV head shared by a group of
      query heads; output matvec; add to `x`.
@@ -309,7 +341,7 @@ the memory ceiling.
    (argmax when greedy).
 
 The same pass runs llama2.c and GGUF models: loaders produce weight views, and each matrix
-dispatches to the f32 or the Q8_0 matvec.
+dispatches on its type to the f32, Q8_0, Q4_0 or Q6_K matvec.
 
 ### Design decisions
 
@@ -336,8 +368,11 @@ dispatches to the f32 or the Q8_0 matvec.
 
 ## Limitations and roadmap
 
-- **Q4_0 / K-quants.** Only F32 and Q8_0 weights; F16 and smaller quantizations are refused with
-  a clear error.
+- **Other quantizations.** F32, Q8_0, Q4_0 and Q6_K weight matrices only (Q6_K exactly as far
+  as TinyLlama Q4_0's output layer needs it); F16 matrices and the other K-quants are refused
+  with a clear error. The Q6_K matvec is one row at a time, without the multi-row treatment.
+- **f32 operations differ from ggml in the last bits.** The quantized kernels match ggml exactly;
+  RMSNorm, RoPE, softmax and SiLU do not, which decides near-ties such as Q4_0's step 41.
 - **Batched prefill.** Prompts are fed one token at a time. The packed matmul (89% of single-core
   peak) is benchmarked but not yet used: prefill as one matmul per weight would use it.
 - **Sampling.** Temperature and top-p (as llama2.c); no top-k, min-p or repetition penalty.

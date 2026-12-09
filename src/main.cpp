@@ -1,5 +1,5 @@
 // kestrel command-line runner for Llama models: llama2.c checkpoints and
-// GGUF files (F32 / Q8_0 weights).
+// GGUF files (F32 / Q8_0 / Q4_0 / Q6_K weights).
 //
 //   kestrel_cli --model models/stories15M.bin --tokenizer models/tokenizer.bin
 //               --prompt "Once upon a time" --steps 256 [--threads N]
@@ -46,7 +46,7 @@ void print_usage(std::FILE* out) {
                  "kestrel %.*s\n"
                  "usage: kestrel_cli --model PATH [--tokenizer PATH] [options]\n"
                  "  --model PATH      llama2.c checkpoint (e.g. models/stories15M.bin) or a\n"
-                 "                    GGUF file (llama architecture, F32/Q8_0 weights)\n"
+                 "                    GGUF file (llama architecture, F32/Q8_0/Q4_0/Q6_K weights)\n"
                  "  --tokenizer PATH  llama2.c tokenizer.bin (llama2.c models only; GGUF\n"
                  "                    files carry their own tokenizer)\n"
                  "  --prompt TEXT     prompt to continue (default: empty)\n"

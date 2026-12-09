@@ -64,7 +64,7 @@ struct GgufValue {
     const std::vector<GgufValue>& as_array() const;
 };
 
-// ggml tensor element types. Only F32, F16 and Q8_0 can be read through
+// ggml tensor element types. Only F32, F16, Q8_0, Q4_0 and Q6_K can be read through
 // GgufTensor; the others are known so files containing them can still be
 // listed and bounds-checked.
 enum class GgmlType : std::uint32_t {
@@ -142,7 +142,7 @@ class GgufFile {
     const std::vector<GgufTensor>& tensors() const { return tensors_; }
     bool has_tensor(const std::string& name) const;
     // Throws std::runtime_error if missing, or if its type is not one kestrel
-    // can compute with (F32, F16, Q8_0).
+    // can compute with (F32, F16, Q8_0, Q4_0, Q6_K).
     const GgufTensor& tensor(const std::string& name) const;
 
    private:

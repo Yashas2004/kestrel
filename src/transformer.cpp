@@ -17,9 +17,10 @@ void check_matrix(const Matrix& m, const char* name, std::size_t rows, std::size
                                     "], expected [" + std::to_string(rows) + ", " +
                                     std::to_string(cols) + "]");
     }
-    if (m.type == WeightType::Q8_0 && cols % kQ8_0BlockValues != 0) {
-        throw std::invalid_argument(std::string("Transformer: Q8_0 matrix ") + name +
-                                    " needs a multiple of 32 columns");
+    if (cols % m.block_values() != 0) {
+        throw std::invalid_argument(std::string("Transformer: quantized matrix ") + name +
+                                    " needs a multiple of " + std::to_string(m.block_values()) +
+                                    " columns");
     }
 }
 
@@ -58,7 +59,6 @@ Transformer::Transformer(const ModelConfig& config, LlamaWeights weights, std::s
     }
     check_matrix(weights_.token_embedding, "token_embedding", c.vocab_size, c.dim);
     check_matrix(weights_.output, "output", c.vocab_size, c.dim);
-    std::vector<const Matrix*> matrices = {&weights_.output};
     for (const LayerMatrices& l : weights_.layers) {
         if (l.attn_norm == nullptr || l.ffn_norm == nullptr) {
             throw std::invalid_argument("Transformer: missing layer norm");
@@ -70,37 +70,51 @@ Transformer::Transformer(const ModelConfig& config, LlamaWeights weights, std::s
         check_matrix(l.w_gate, "w_gate", c.hidden_dim, c.dim);
         check_matrix(l.w_down, "w_down", c.dim, c.hidden_dim);
         check_matrix(l.w_up, "w_up", c.hidden_dim, c.dim);
-        for (const Matrix* m : {&l.wq, &l.wk, &l.wv, &l.wo, &l.w_gate, &l.w_down, &l.w_up}) {
-            matrices.push_back(m);
-        }
     }
-    for (const Matrix* m : matrices) {
-        if (m->type == WeightType::Q8_0) {
-            any_q8_0_ = true;
-        }
-    }
-    if (any_q8_0_) {
-        x_blocks_.resize(std::max(c.dim, c.hidden_dim) / kQ8_0BlockValues);
-    }
+    // Sized for any input; a format's buffer is only written when some
+    // matrix needs it, and check_matrix made those inputs whole blocks.
+    const std::size_t widest = std::max(c.dim, c.hidden_dim);
+    x_q8_0_.resize(widest / kQ8_0BlockValues);
+    x_q8_K_.resize(widest / kQK_K);
 }
 
 Transformer::Transformer(const Model& model) : Transformer(model.config(), model.weights()) {}
 
-Transformer::Activation Transformer::prepare(const float* x, std::size_t n) {
+Transformer::Activation Transformer::prepare(const float* x, std::size_t n,
+                                             std::initializer_list<const Matrix*> consumers) {
+    bool need_q8_0 = false;
+    bool need_q8_K = false;
+    for (const Matrix* m : consumers) {
+        need_q8_0 = need_q8_0 || m->type == WeightType::Q8_0 || m->type == WeightType::Q4_0;
+        need_q8_K = need_q8_K || m->type == WeightType::Q6_K;
+    }
     Activation a;
     a.values = x;
-    if (any_q8_0_) {
-        ops::quantize_row_q8_0(x, x_blocks_.data(), n);
-        a.blocks = x_blocks_.data();
+    if (need_q8_0) {
+        ops::quantize_row_q8_0(x, x_q8_0_.data(), n);
+        a.q8_0 = x_q8_0_.data();
+    }
+    if (need_q8_K) {
+        ops::quantize_row_q8_K(x, x_q8_K_.data(), n);
+        a.q8_K = x_q8_K_.data();
     }
     return a;
 }
 
 void Transformer::matvec(const Matrix& w, const Activation& x, float* y) {
-    if (w.type == WeightType::F32) {
-        ops::matvec(w.f32(), x.values, y, w.rows, w.cols);
-    } else {
-        ops::matvec_q8_0(w.q8_0(), x.blocks, y, w.rows, w.cols);
+    switch (w.type) {
+        case WeightType::F32:
+            ops::matvec(w.f32(), x.values, y, w.rows, w.cols);
+            break;
+        case WeightType::Q8_0:
+            ops::matvec_q8_0(w.q8_0(), x.q8_0, y, w.rows, w.cols);
+            break;
+        case WeightType::Q4_0:
+            ops::matvec_q4_0(w.q4_0(), x.q8_0, y, w.rows, w.cols);
+            break;
+        case WeightType::Q6_K:
+            ops::matvec_q6_K(w.q6_K(), x.q8_K, y, w.rows, w.cols);
+            break;
     }
 }
 
@@ -127,7 +141,7 @@ const float* Transformer::forward(int token, std::size_t pos) {
 
         // Attention block: x += wo * attention(rope(wq * norm(x)), rope(wk * norm(x)), ...)
         ops::rmsnorm(x, w.attn_norm, xb_.data(), dim, c.norm_eps);
-        const Activation normed = prepare(xb_.data(), dim);
+        const Activation normed = prepare(xb_.data(), dim, {&w.wq, &w.wk, &w.wv});
         matvec(w.wq, normed, q_.data());
         matvec(w.wk, normed, k_.data());
         matvec(w.wv, normed, v_.data());
@@ -135,21 +149,21 @@ const float* Transformer::forward(int token, std::size_t pos) {
         ops::rope(k_, pos, c.head_dim(), c.rope_theta);
         cache_.write(l, pos, k_, v_);
         ops::attention(q_, cache_, l, pos, c.n_kv_heads, attn_out_);
-        matvec(w.wo, prepare(attn_out_.data(), dim), xb2_.data());
+        matvec(w.wo, prepare(attn_out_.data(), dim, {&w.wo}), xb2_.data());
         ops::add(x, xb2_.data(), x, dim);
 
         // Feed-forward block: x += down * (silu(gate * norm(x)) * (up * norm(x)))
         ops::rmsnorm(x, w.ffn_norm, xb_.data(), dim, c.norm_eps);
-        const Activation ffn_in = prepare(xb_.data(), dim);
+        const Activation ffn_in = prepare(xb_.data(), dim, {&w.w_gate, &w.w_up});
         matvec(w.w_gate, ffn_in, hb_.data());
         matvec(w.w_up, ffn_in, hb2_.data());
         ops::swiglu(hb_.data(), hb2_.data(), hb_.data(), hidden);
-        matvec(w.w_down, prepare(hb_.data(), hidden), xb_.data());
+        matvec(w.w_down, prepare(hb_.data(), hidden, {&w.w_down}), xb_.data());
         ops::add(x, xb_.data(), x, dim);
     }
 
     ops::rmsnorm(x, weights_.output_norm, x, dim, c.norm_eps);
-    matvec(weights_.output, prepare(x, dim), logits_.data());
+    matvec(weights_.output, prepare(x, dim, {&weights_.output}), logits_.data());
     return logits_.data();
 }
 

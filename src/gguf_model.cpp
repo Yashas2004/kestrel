@@ -44,9 +44,13 @@ Matrix load_matrix(const GgufFile& file, const std::string& name, std::size_t ro
         m.type = WeightType::F32;
     } else if (t.type == GgmlType::Q8_0) {
         m.type = WeightType::Q8_0;
+    } else if (t.type == GgmlType::Q4_0) {
+        m.type = WeightType::Q4_0;
+    } else if (t.type == GgmlType::Q6_K) {
+        m.type = WeightType::Q6_K;
     } else {
         throw model_error("tensor " + name + " is " + ggml_type_name(t.type) +
-                          "; weight matrices must be F32 or Q8_0");
+                          "; weight matrices must be F32, Q8_0, Q4_0 or Q6_K");
     }
     m.data = t.data;
     m.rows = rows;

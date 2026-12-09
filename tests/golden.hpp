@@ -23,11 +23,16 @@ inline bool model_files_present() {
 }
 
 inline const std::string kTinyLlamaPath = source_path("models/tinyllama-1.1b-chat-v1.0.Q8_0.gguf");
+inline const std::string kTinyLlamaQ4_0Path =
+    source_path("models/tinyllama-1.1b-chat-v1.0.Q4_0.gguf");
 
 struct GoldenCase {
     std::string prompt;
     std::vector<int> prompt_tokens;
     std::vector<int> tokens;  // token at each position, starting with BOS
+    // Generated tokens expected to match; all of them when the file has no
+    // match_steps line.
+    std::size_t match_steps = 0;
 };
 
 inline std::vector<int> parse_ids(const std::string& text) {
@@ -56,6 +61,8 @@ inline std::vector<GoldenCase> load_golden(
             cases.back().prompt_tokens = parse_ids(line.substr(14));
         } else if (line.rfind("tokens ", 0) == 0) {
             cases.back().tokens = parse_ids(line.substr(7));
+        } else if (line.rfind("match_steps ", 0) == 0) {
+            cases.back().match_steps = std::stoul(line.substr(12));
         }
     }
     return cases;
