@@ -93,8 +93,9 @@ TopTwo top_two(const float* logits, std::size_t n);
 // forwards one token per step; while the prompt lasts the next token is the
 // next prompt token, after that sampler.sample(logits) chooses it. It stops
 // after `steps` steps (0 or more than config().seq_len means
-// config().seq_len, as in run.c) or when the next token is in `stop_tokens`
-// (run.c stops on BOS; llama.cpp on end-of-generation tokens such as EOS).
+// config().seq_len, as in run.c) or when a generated (not prompt) token is
+// in `stop_tokens` (by default BOS, where run.c stops, and EOS;
+// Tokenizer::stop_ids() gives a model's own).
 //
 // on_token(prev, next) is called for every next token that does not stop
 // generation, right after it is chosen (transformer.logits() still holds
@@ -106,12 +107,13 @@ TopTwo top_two(const float* logits, std::size_t n);
 std::vector<int> generate(Transformer& transformer, const std::vector<int>& prompt_tokens,
                           std::size_t steps, Sampler& sampler,
                           const std::function<void(int prev, int next)>& on_token = {},
-                          const std::vector<int>& stop_tokens = {Tokenizer::kBos});
+                          const std::vector<int>& stop_tokens = {Tokenizer::kBos, Tokenizer::kEos});
 
 // generate() with greedy sampling (argmax).
 std::vector<int> generate_greedy(Transformer& transformer, const std::vector<int>& prompt_tokens,
                                  std::size_t steps,
                                  const std::function<void(int prev, int next)>& on_token = {},
-                                 const std::vector<int>& stop_tokens = {Tokenizer::kBos});
+                                 const std::vector<int>& stop_tokens = {Tokenizer::kBos,
+                                                                        Tokenizer::kEos});
 
 }  // namespace kestrel

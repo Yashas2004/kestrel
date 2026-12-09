@@ -77,6 +77,7 @@ Tokenizer::Tokenizer(const std::string& path, std::size_t vocab_size) {
         // run.c: byte b is token b + 3 (ids 0-2 are <unk>, <s>, </s>).
         byte_ids_[b] = static_cast<int>(b) + 3;
     }
+    stop_ids_ = {kBos, kEos};
 }
 
 Tokenizer::Tokenizer(const GgufFile& file) {
@@ -151,6 +152,7 @@ Tokenizer::Tokenizer(const GgufFile& file) {
         }
         byte_ids_[b] = id;
     }
+    stop_ids_ = {eos_id_};
 }
 
 const std::string& Tokenizer::piece(int id) const {

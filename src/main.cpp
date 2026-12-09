@@ -205,13 +205,11 @@ int main(int argc, char** argv) {
         std::unique_ptr<kestrel::Tokenizer> tokenizer;
         kestrel::ModelConfig config;
         kestrel::LlamaWeights weights;
-        std::vector<int> stop_tokens;
         if (is_gguf(options.model)) {
             gguf_model = std::make_unique<kestrel::GgufModel>(options.model);
             tokenizer = std::make_unique<kestrel::Tokenizer>(gguf_model->file());
             config = gguf_model->config();
             weights = gguf_model->weights();
-            stop_tokens = {tokenizer->eos_id()};  // llama.cpp stops at end of generation
         } else {
             if (options.tokenizer.empty()) {
                 throw std::invalid_argument("--tokenizer is required for llama2.c models");
@@ -221,7 +219,6 @@ int main(int argc, char** argv) {
                                                              llama2c_model->config().vocab_size);
             config = llama2c_model->config();
             weights = llama2c_model->weights();
-            stop_tokens = {tokenizer->bos_id()};  // run.c stops at BOS
         }
 
         std::size_t ctx = options.ctx > 0 ? static_cast<std::size_t>(options.ctx)
@@ -284,15 +281,16 @@ int main(int argc, char** argv) {
                     }
                 }
                 ++position;
-            });
+            },
+            tokenizer->stop_ids());
         const Clock::time_point end = Clock::now();
         std::printf("\n");
 
         if (options.debug_logits) {
             print_ids("generated tokens", generated);
             if (tokens.size() > prompt_tokens.size() &&
-                std::find(stop_tokens.begin(), stop_tokens.end(), tokens.back()) !=
-                    stop_tokens.end()) {
+                std::find(tokenizer->stop_ids().begin(), tokenizer->stop_ids().end(),
+                          tokens.back()) != tokenizer->stop_ids().end()) {
                 std::fprintf(stderr, "stopped at token %d\n", tokens.back());
             }
         }

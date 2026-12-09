@@ -13,6 +13,7 @@
 
 #include "gguf_builder.hpp"
 #include "golden.hpp"
+#include "kestrel/chat.hpp"
 #include "kestrel/quant.hpp"
 #include "kestrel/threading.hpp"
 #include "kestrel/tokenizer.hpp"
@@ -320,6 +321,7 @@ TEST_F(TinyLlamaTest, TokenizerMatchesLlamaCpp) {
     const kestrel::Tokenizer tokenizer(model.file());
     EXPECT_EQ(tokenizer.bos_id(), 1);
     EXPECT_EQ(tokenizer.eos_id(), 2);
+    EXPECT_EQ(tokenizer.stop_ids(), (std::vector<int>{2}));  // EOS only, as llama.cpp
     const auto cases = kt::load_tokenizations("tests/data/tinyllama_tokenizer_golden.txt");
     ASSERT_GE(cases.size(), 10u);
     for (const auto& c : cases) {
@@ -357,6 +359,35 @@ TEST_F(TinyLlamaTest, GreedyGenerationMatchesLlamaCpp) {
         EXPECT_EQ(tokens, expected);
     }
     kestrel::set_num_threads(saved_threads);
+}
+
+// A chat model ends its reply with EOS; generation must stop there rather
+// than run on to the step limit.
+TEST_F(TinyLlamaTest, GenerationStopsAtEos) {
+    if (!kestrel::ops::q8_0_uses_avx2()) {
+        GTEST_SKIP() << "generation check needs an AVX2 build (e.g. -DKESTREL_NATIVE=ON)";
+    }
+    const GgufModel model(kt::kTinyLlamaPath);
+    const kestrel::Tokenizer tokenizer(model.file());
+    const kestrel::ChatTemplate chat = kestrel::ChatTemplate::from_gguf(model.file());
+    const std::vector<int> prompt =
+        chat.encode(tokenizer, {{"user", "What is the capital of France?"}}, true);
+    const std::size_t steps = 256;
+    Transformer transformer(model.config(), model.weights(), steps);
+    std::vector<int> streamed;
+    const std::vector<int> tokens = kestrel::generate_greedy(
+        transformer, prompt, steps, [&](int, int next) { streamed.push_back(next); },
+        tokenizer.stop_ids());
+    ASSERT_LT(tokens.size(), steps + 1) << "ran to the step limit without EOS";
+    EXPECT_EQ(tokens.back(), tokenizer.eos_id());
+    // The prompt's own EOS tokens did not stop it: a non-empty reply came
+    // first, with no EOS in it.
+    ASSERT_GT(tokens.size(), prompt.size() + 1);
+    EXPECT_EQ(std::count(tokens.begin() + static_cast<std::ptrdiff_t>(prompt.size()),
+                         tokens.end() - 1, tokenizer.eos_id()),
+              0);
+    // Every token but the stop token was reported to the callback.
+    EXPECT_EQ(streamed, std::vector<int>(tokens.begin() + 1, tokens.end() - 1));
 }
 
 }  // namespace

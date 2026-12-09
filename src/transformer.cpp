@@ -190,10 +190,13 @@ std::vector<int> generate(Transformer& transformer, const std::vector<int>& prom
     int token = prompt_tokens[0];
     for (std::size_t pos = 0; pos < steps; ++pos) {
         const float* logits = transformer.forward(token, pos);
-        const int next =
-            pos + 1 < prompt_tokens.size() ? prompt_tokens[pos + 1] : sampler.sample(logits);
+        const bool in_prompt = pos + 1 < prompt_tokens.size();
+        const int next = in_prompt ? prompt_tokens[pos + 1] : sampler.sample(logits);
         tokens.push_back(next);
-        if (std::find(stop_tokens.begin(), stop_tokens.end(), next) != stop_tokens.end()) {
+        // Only a generated token stops: a prompt may contain stop tokens
+        // (a chat prompt has an EOS after every message).
+        if (!in_prompt &&
+            std::find(stop_tokens.begin(), stop_tokens.end(), next) != stop_tokens.end()) {
             break;
         }
         if (on_token) {

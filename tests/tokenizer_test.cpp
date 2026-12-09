@@ -77,6 +77,8 @@ TEST_F(TokenizerTest, BosEosAndEmptyText) {
     const std::vector<int> tokens = tokenizer.encode("Once", true, true);
     EXPECT_EQ(tokens.front(), Tokenizer::kBos);
     EXPECT_EQ(tokens.back(), Tokenizer::kEos);
+    // Generation stops at BOS (as run.c) and at EOS.
+    EXPECT_EQ(tokenizer.stop_ids(), (std::vector<int>{Tokenizer::kBos, Tokenizer::kEos}));
 }
 
 TEST_F(TokenizerTest, DecodeStripsLeadingSpaceOnlyAfterBos) {

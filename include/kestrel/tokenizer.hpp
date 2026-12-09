@@ -38,6 +38,11 @@ class Tokenizer {
     int bos_id() const { return bos_id_; }
     int eos_id() const { return eos_id_; }
 
+    // Tokens that end generation: EOS, and for a llama2.c tokenizer.bin also
+    // BOS, where run.c stops (BOS separates the stories its models were
+    // trained on).
+    const std::vector<int>& stop_ids() const { return stop_ids_; }
+
     std::size_t vocab_size() const { return pieces_.size(); }
     const std::string& piece(int id) const;
 
@@ -75,6 +80,7 @@ class Tokenizer {
     std::array<int, 256> byte_ids_{};      // token for raw byte b (byte fallback)
     int bos_id_ = kBos;
     int eos_id_ = kEos;
+    std::vector<int> stop_ids_;
     bool add_space_prefix_ = true;
 };
 
