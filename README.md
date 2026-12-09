@@ -142,6 +142,67 @@ Unit tests cover the rest: the GGUF parser (every metadata type, alignment edge 
 truncation of a file throws), shape validation of models, fp16 conversion (every half value, and
 all rounding cases against F16C), and the kernels against naive references.
 
+## Performance
+
+Machine: Intel Core i5-13450HX laptop (6 P-cores with Hyper-Threading + 4 E-cores, 16 threads,
+20 MiB L3), 7 GiB of RAM visible to WSL2 on Windows, GCC 13.3, Release with `-march=native`.
+Raw results and commands are in [docs/bench/](docs/bench/).
+
+Caveats, honestly: this is one laptop under WSL2. The CPU clock is not fixed and was not measured,
+and Windows schedules the threads across P and E cores. Single-thread numbers repeat within a few
+percent; 6-thread numbers swing by 10 to 20% between runs. Later comparisons therefore run
+variants interleaved and report medians, but differences of a few percent at 6 threads are within
+noise.
+
+### Matmul (prefill-style), single precision
+
+N x N x N, GFLOP/s. Single-core peak is taken as 147 GFLOP/s: 2 FMA units x 8 floats x 2 FLOP x
+4.6 GHz (the P-core maximum turbo in Intel's specification).
+
+| Version | N=1024 | % of 1-core peak | Source |
+|---|---|---|---|
+| naive i-k-j loop, `-O3` | 19.8 | 13% | [baseline](docs/bench/baseline.txt) |
+| naive, `-march=native` | 25.9 | 18% | [02-blocked](docs/bench/02-blocked.txt) |
+| cache-blocked (64 x 256 x 64) | 27.1 | 18% | [03-microkernel](docs/bench/03-microkernel.txt) |
+| packed A/B + AVX2/FMA 6x16 micro-kernel | 131.1 | 89% | [06-regression](docs/bench/06-regression.txt) |
+| same, OpenMP 2D tile split, 6 threads | 472.9 | 3.6x one thread | [06-regression](docs/bench/06-regression.txt) |
+| same, 16 threads, N=2048 | 573.2 | 4.5x one thread | [05-2d-split-gemv](docs/bench/05-2d-split-gemv.txt) |
+
+### Matrix-vector (decode), against memory bandwidth
+
+Decode multiplies every weight once per token, so it is limited by memory bandwidth. The ceiling
+is a measured read-only STREAM-style benchmark: **58.5 GB/s** at 6 threads (24.2 GB/s at 1 thread;
+more threads are slower) ([05-2d-split-gemv](docs/bench/05-2d-split-gemv.txt)). GB/s counts weight
+bytes read, and every matrix here is larger than L3, or cycled through copies that are.
+
+| Kernel | Shape [out, in] | 1 thread | 6 threads | 6 threads, % of 58.5 | Source |
+|---|---|---|---|---|---|
+| f32 GEMV, x[1,in] W[in,out], column chunks | [11008, 4096] | 16.1 | 42.3 | 72% | [07-matvec](docs/bench/07-matvec.txt) |
+| f32 row-dot matvec, W[out,in] | [4096, 4096] | 19.6 | 57.6 | 98% | [07-matvec](docs/bench/07-matvec.txt) |
+| f32 row-dot matvec | [11008, 4096] | 21.5 | 53.0 | 91% | [07-matvec](docs/bench/07-matvec.txt) |
+| Q8_0, first version | [32000, 2048] | 14.0 | 47.4 | 81% | [10-q8_0-multirow](docs/bench/10-q8_0-multirow.txt) |
+| Q8_0, 4 rows/pass + prefetch + dynamic chunks | [32000, 2048] | 18.3 | 53.6 | 92% | [10-q8_0-multirow](docs/bench/10-q8_0-multirow.txt) |
+
+Q8_0 stores 34 bytes per 32 weights instead of 128, so at the same GB/s it is 3.8x faster than f32.
+At 1 thread the Q8_0 kernel is limited by compute, not bandwidth.
+
+### TinyLlama 1.1B Q8_0 decode vs llama.cpp
+
+Prompt "Once upon a time", 64 generated tokens; decode-only speed over the 63 steps after the
+first token (llama.cpp's "eval time"), median of 3 interleaved runs. 1,099.4 MB of weights are read
+per token. llama.cpp is commit 279ba5e, CPU Release build with `GGML_NATIVE=ON`, stock settings
+([10-q8_0-multirow](docs/bench/10-q8_0-multirow.txt), earlier run in
+[09-tinyllama-decode](docs/bench/09-tinyllama-decode.txt)).
+
+| Threads | kestrel tok/s | kestrel GB/s | llama.cpp tok/s | llama.cpp GB/s | kestrel / llama.cpp |
+|---|---|---|---|---|---|
+| 1 | 17.77 | 19.5 (33% of 58.5) | 14.57 | 16.0 (27%) | 1.22 |
+| 6 | 43.81 | 48.2 (82%) | 47.67 | 52.4 (90%) | 0.92 |
+
+At 1 thread kestrel is faster: its Q8_0 kernel does the same arithmetic as ggml's, but four rows
+share each activation block and the weights are prefetched. At 6 threads llama.cpp gets closer to
+the memory ceiling.
+
 ## License
 
 MIT, see [LICENSE](LICENSE).
