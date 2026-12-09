@@ -28,13 +28,29 @@ if(KESTREL_SANITIZE)
     target_link_options(kestrel_sanitizers INTERFACE ${KESTREL_SANITIZER_FLAGS})
 endif()
 
+# --- Native CPU tuning ----------------------------------------------------
+# -march=native lets the compiler use every instruction set this CPU has
+# (AVX2, FMA, ...). The binary may then not run on older CPUs, so it is only
+# on by default for Release builds. Turn off with -DKESTREL_NATIVE=OFF.
+if(CMAKE_BUILD_TYPE STREQUAL "Release")
+    set(KESTREL_NATIVE_DEFAULT ON)
+else()
+    set(KESTREL_NATIVE_DEFAULT OFF)
+endif()
+option(KESTREL_NATIVE "Compile with -march=native" ${KESTREL_NATIVE_DEFAULT})
+
+add_library(kestrel_native INTERFACE)
+if(KESTREL_NATIVE)
+    target_compile_options(kestrel_native INTERFACE -march=native)
+endif()
+
 # --- The core library ----------------------------------------------------
 add_library(kestrel
     src/version.cpp
     src/tensor.cpp
     src/ops.cpp)
 target_include_directories(kestrel PUBLIC include)
-target_link_libraries(kestrel PRIVATE kestrel_warnings kestrel_sanitizers)
+target_link_libraries(kestrel PRIVATE kestrel_warnings kestrel_sanitizers kestrel_native)
 
 # --- Command-line program ------------------------------------------------
 add_executable(kestrel_cli src/main.cpp)

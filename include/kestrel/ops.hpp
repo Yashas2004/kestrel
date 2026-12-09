@@ -14,7 +14,12 @@ Tensor add(const Tensor& a, const Tensor& b);
 Tensor mul(const Tensor& a, const Tensor& b);
 
 // Matrix product of 2D tensors: [M, K] x [K, N] -> [M, N].
+// Cache-blocked implementation; this is the one to use.
 Tensor matmul(const Tensor& a, const Tensor& b);
+
+// Same result as matmul, computed with a simple triple loop. Slow, but easy
+// to verify by eye, so tests use it as the reference for matmul.
+Tensor matmul_naive(const Tensor& a, const Tensor& b);
 
 // Softmax over the last dimension of a 2D tensor (each row sums to 1).
 Tensor softmax(const Tensor& x);

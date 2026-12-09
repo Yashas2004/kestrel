@@ -2,7 +2,10 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <random>
 #include <stdexcept>
 #include <vector>
 
@@ -62,6 +65,7 @@ TEST(Ops, MatmulTwoByThreeTimesThreeByTwo) {
     Tensor c = ops::matmul(a, b);
     EXPECT_EQ(c.shape(), (Shape{2, 2}));
     expect_all_near(c, {58, 64, 139, 154});
+    expect_all_near(ops::matmul_naive(a, b), {58, 64, 139, 154});
 }
 
 TEST(Ops, MatmulByIdentityReturnsInput) {
@@ -75,6 +79,61 @@ TEST(Ops, MatmulRejectsBadShapes) {
     Tensor b(Shape{2, 2});  // inner dims 3 vs 2
     EXPECT_THROW(ops::matmul(a, b), std::invalid_argument);
     EXPECT_THROW(ops::matmul(Tensor(Shape{3}), Tensor(Shape{3, 1})), std::invalid_argument);
+    EXPECT_THROW(ops::matmul_naive(a, b), std::invalid_argument);
+}
+
+Tensor random_tensor(const Shape& shape, unsigned seed) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    Tensor t(shape);
+    for (std::size_t i = 0; i < t.numel(); ++i) {
+        t.data()[i] = dist(rng);
+    }
+    return t;
+}
+
+// Compares the blocked matmul against matmul_naive on shapes that are not
+// multiples of the block sizes (64 x 256 x 64), so partial edge tiles in
+// every direction get exercised, plus 1x1x1 and an exact 64x64x64 tile.
+//
+// Why a tolerance instead of exact equality: float addition is not
+// associative, so (a + b) + c can differ from a + (b + c) in the last bit.
+// Any kernel that sums the K products in a different order or fuses
+// multiply-adds (FMA) gives slightly different results, and optimized
+// kernels do exactly that. The current blocked kernel happens to keep the
+// same k order per element, but the test must not depend on that.
+//
+// The tolerance is relative to the result's size, with a floor of 1 so
+// values near zero (where the K terms cancelled out) are compared on an
+// absolute scale instead of demanding tiny relative error. 1e-4 is far
+// above float rounding for K <= 300 but far below the error from a missed
+// or doubled term (each term is up to 1 in size).
+TEST(Ops, MatmulMatchesNaiveOnAwkwardShapes) {
+    struct Case {
+        std::size_t m;
+        std::size_t k;
+        std::size_t n;
+    };
+    const Case cases[] = {{1, 1, 1}, {37, 53, 71}, {64, 64, 64}, {65, 129, 33}, {200, 300, 150}};
+    constexpr float kRelTol = 1e-4f;
+
+    unsigned seed = 100;
+    for (const Case& c : cases) {
+        SCOPED_TRACE("shape " + std::to_string(c.m) + "x" + std::to_string(c.k) + "x" +
+                     std::to_string(c.n));
+        const Tensor a = random_tensor({c.m, c.k}, seed++);
+        const Tensor b = random_tensor({c.k, c.n}, seed++);
+
+        const Tensor expected = ops::matmul_naive(a, b);
+        const Tensor actual = ops::matmul(a, b);
+        ASSERT_EQ(actual.shape(), (Shape{c.m, c.n}));
+
+        for (std::size_t i = 0; i < expected.numel(); ++i) {
+            const float ref = expected.data()[i];
+            const float tol = kRelTol * std::max(1.0f, std::fabs(ref));
+            ASSERT_NEAR(actual.data()[i], ref, tol) << "element " << i;
+        }
+    }
 }
 
 // --- softmax -----------------------------------------------------------------

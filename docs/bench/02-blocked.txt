@@ -1,0 +1,57 @@
+CPU: 13th Gen Intel(R) Core(TM) i5-13450HX
+Build: Release (-O3 -DNDEBUG -march=native), KESTREL_SANITIZE=OFF, c++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+Blocks: kBlockM=64, kBlockK=256, kBlockN=64
+Command: ./build-release/bench/kestrel_bench --benchmark_repetitions=5 --benchmark_report_aggregates_only=true
+
+2026-12-09T14:51:39+00:00
+Running ./build-release/bench/kestrel_bench
+Run on (16 X 2611.2 MHz CPU s)
+CPU Caches:
+  L1 Data 48 KiB (x8)
+  L1 Instruction 32 KiB (x8)
+  L2 Unified 1280 KiB (x8)
+  L3 Unified 20480 KiB (x1)
+Load Average: 0.19, 0.39, 0.31
+-------------------------------------------------------------------------------------
+Benchmark                           Time             CPU   Iterations UserCounters...
+-------------------------------------------------------------------------------------
+BM_MatmulNaive/128_mean         0.123 ms        0.128 ms            5 FLOPS=32.8725G/s
+BM_MatmulNaive/128_median       0.123 ms        0.134 ms            5 FLOPS=31.3395G/s
+BM_MatmulNaive/128_stddev       0.005 ms        0.008 ms            5 FLOPS=2.13226G/s
+BM_MatmulNaive/128_cv            3.93 %          6.32 %             5 FLOPS=6.49%
+BM_MatmulNaive/256_mean         1.000 ms         1.04 ms            5 FLOPS=32.3033G/s
+BM_MatmulNaive/256_median        1.02 ms         1.04 ms            5 FLOPS=32.2454G/s
+BM_MatmulNaive/256_stddev       0.048 ms        0.008 ms            5 FLOPS=234.809M/s
+BM_MatmulNaive/256_cv            4.79 %          0.72 %             5 FLOPS=0.73%
+BM_MatmulNaive/512_mean          7.15 ms         7.81 ms            5 FLOPS=34.3943G/s
+BM_MatmulNaive/512_median        7.14 ms         7.78 ms            5 FLOPS=34.4833G/s
+BM_MatmulNaive/512_stddev       0.064 ms        0.069 ms            5 FLOPS=303.043M/s
+BM_MatmulNaive/512_cv            0.89 %          0.89 %             5 FLOPS=0.88%
+BM_MatmulNaive/1024_mean         75.7 ms         82.6 ms            5 FLOPS=26.0136G/s
+BM_MatmulNaive/1024_median       75.9 ms         82.8 ms            5 FLOPS=25.9369G/s
+BM_MatmulNaive/1024_stddev      0.763 ms        0.832 ms            5 FLOPS=264.688M/s
+BM_MatmulNaive/1024_cv           1.01 %          1.01 %             5 FLOPS=1.02%
+BM_Matmul/128_mean              0.108 ms        0.118 ms            5 FLOPS=35.5231G/s
+BM_Matmul/128_median            0.108 ms        0.118 ms            5 FLOPS=35.5376G/s
+BM_Matmul/128_stddev            0.000 ms        0.000 ms            5 FLOPS=28.0713M/s
+BM_Matmul/128_cv                 0.08 %          0.08 %             5 FLOPS=0.08%
+BM_Matmul/256_mean              0.877 ms        0.957 ms            5 FLOPS=35.0627G/s
+BM_Matmul/256_median            0.874 ms        0.954 ms            5 FLOPS=35.1885G/s
+BM_Matmul/256_stddev            0.008 ms        0.009 ms            5 FLOPS=328.105M/s
+BM_Matmul/256_cv                 0.95 %          0.95 %             5 FLOPS=0.94%
+BM_Matmul/512_mean               7.71 ms         8.41 ms            5 FLOPS=31.9249G/s
+BM_Matmul/512_median             7.70 ms         8.40 ms            5 FLOPS=31.9424G/s
+BM_Matmul/512_stddev            0.058 ms        0.064 ms            5 FLOPS=240.406M/s
+BM_Matmul/512_cv                 0.76 %          0.76 %             5 FLOPS=0.75%
+BM_Matmul/1024_mean              80.6 ms         87.9 ms            5 FLOPS=24.4223G/s
+BM_Matmul/1024_median            80.8 ms         88.1 ms            5 FLOPS=24.3676G/s
+BM_Matmul/1024_stddev           0.961 ms         1.05 ms            5 FLOPS=289.916M/s
+BM_Matmul/1024_cv                1.19 %          1.19 %             5 FLOPS=1.19%
+BM_Softmax_mean                   834 us          909 us            5 items_per_second=288.421M/s
+BM_Softmax_median                 832 us          908 us            5 items_per_second=288.732M/s
+BM_Softmax_stddev                4.78 us         5.81 us            5 items_per_second=1.84139M/s
+BM_Softmax_cv                    0.57 %          0.64 %             5 items_per_second=0.64%
+BM_Rmsnorm_mean                   154 us          166 us            5 items_per_second=1.58366G/s
+BM_Rmsnorm_median                 154 us          166 us            5 items_per_second=1.58259G/s
+BM_Rmsnorm_stddev               0.248 us        0.267 us            5 items_per_second=2.55822M/s
+BM_Rmsnorm_cv                    0.16 %          0.16 %             5 items_per_second=0.16%

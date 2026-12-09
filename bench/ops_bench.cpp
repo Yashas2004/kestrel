@@ -25,13 +25,15 @@ Tensor random_tensor(const Tensor::Shape& shape, unsigned seed) {
     return t;
 }
 
-void BM_Matmul(benchmark::State& state) {
+// Shared body for the matmul benchmarks: N x N times N x N.
+template <Tensor (*MatmulFn)(const Tensor&, const Tensor&)>
+void run_matmul(benchmark::State& state) {
     const auto n = static_cast<std::size_t>(state.range(0));
     const Tensor a = random_tensor({n, n}, 1);
     const Tensor b = random_tensor({n, n}, 2);
 
     for (auto _ : state) {
-        Tensor c = ops::matmul(a, b);
+        Tensor c = MatmulFn(a, b);
         benchmark::DoNotOptimize(c.data());
     }
 
@@ -41,8 +43,12 @@ void BM_Matmul(benchmark::State& state) {
     const double total_flops = flops_per_iter * static_cast<double>(state.iterations());
     state.counters["FLOPS"] = benchmark::Counter(total_flops, benchmark::Counter::kIsRate);
 }
-BENCHMARK(BM_Matmul)->Arg(64)->Arg(128)->Arg(256)->Arg(512)->Arg(1024)->Unit(
-    benchmark::kMillisecond);
+
+void BM_MatmulNaive(benchmark::State& state) { run_matmul<ops::matmul_naive>(state); }
+BENCHMARK(BM_MatmulNaive)->Arg(128)->Arg(256)->Arg(512)->Arg(1024)->Unit(benchmark::kMillisecond);
+
+void BM_Matmul(benchmark::State& state) { run_matmul<ops::matmul>(state); }
+BENCHMARK(BM_Matmul)->Arg(128)->Arg(256)->Arg(512)->Arg(1024)->Unit(benchmark::kMillisecond);
 
 void BM_Softmax(benchmark::State& state) {
     const Tensor x = random_tensor({64, 4096}, 3);

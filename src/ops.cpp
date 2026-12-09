@@ -1,5 +1,6 @@
 #include "kestrel/ops.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <stdexcept>
@@ -38,6 +39,66 @@ void require_ndim(const char* op, const char* name, const Tensor& t, std::size_t
     }
 }
 
+// Checks a [M, K] x [K, N] matmul and returns {M, K, N}.
+struct MatmulDims {
+    std::size_t m;
+    std::size_t k;
+    std::size_t n;
+};
+
+MatmulDims check_matmul_shapes(const char* op, const Tensor& a, const Tensor& b) {
+    require_ndim(op, "a", a, 2);
+    require_ndim(op, "b", b, 2);
+    if (b.shape()[0] != a.shape()[1]) {
+        throw std::invalid_argument(std::string(op) + ": inner dimensions differ, " +
+                                    shape_to_string(a.shape()) + " x " +
+                                    shape_to_string(b.shape()));
+    }
+    return MatmulDims{a.shape()[0], a.shape()[1], b.shape()[1]};
+}
+
+// Block sizes for the cache-blocked matmul. Each block of work multiplies a
+// kBlockM x kBlockK tile of A by a kBlockK x kBlockN tile of B into a
+// kBlockM x kBlockN tile of C. With floats (4 bytes) that is:
+//
+//   C tile: 64 x 64  =  16 KiB  -> fits in L1 data cache (48 KiB on the dev
+//                                   machine) with room to spare, so the C row
+//                                   being updated stays in L1 across the k loop.
+//   B tile: 256 x 64 =  64 KiB  -> too big for L1 but well inside L2
+//                                   (1.25 MiB). It is re-read once for every
+//                                   row i of the tile, so those re-reads hit L2
+//                                   instead of main memory.
+//   A tile: 64 x 256 =  64 KiB  -> each A element is loaded once per j-tile
+//                                   and kept in a register for the inner loop.
+//
+// Together A, B and C tiles are ~144 KiB, comfortably inside L2. A row of the
+// B tile and of the C tile is 64 floats = 256 bytes = 4 cache lines, long
+// enough for SIMD and the hardware prefetcher to be effective.
+constexpr std::size_t kBlockM = 64;
+constexpr std::size_t kBlockK = 256;
+constexpr std::size_t kBlockN = 64;
+
+// Inner kernel: C[i0:i_end, j0:j_end] += A[i0:i_end, k0:k_end] * B[k0:k_end, j0:j_end].
+// lda/ldb/ldc are row lengths (the leading dimension) of each full matrix.
+//
+// __restrict__ promises the compiler that A, B and C do not overlap, so a
+// store to C cannot change a value already loaded from A or B. Without it the
+// compiler must assume they might alias and is much more reluctant to
+// vectorize the j loop.
+void matmul_tile(const float* __restrict__ A, const float* __restrict__ B, float* __restrict__ C,
+                 std::size_t lda, std::size_t ldb, std::size_t ldc, std::size_t i0,
+                 std::size_t i_end, std::size_t k0, std::size_t k_end, std::size_t j0,
+                 std::size_t j_end) {
+    for (std::size_t i = i0; i < i_end; ++i) {
+        for (std::size_t k = k0; k < k_end; ++k) {
+            const float a_ik = A[i * lda + k];
+            for (std::size_t j = j0; j < j_end; ++j) {
+                C[i * ldc + j] += a_ik * B[k * ldb + j];
+            }
+        }
+    }
+}
+
 }  // namespace
 
 Tensor add(const Tensor& a, const Tensor& b) {
@@ -58,17 +119,11 @@ Tensor mul(const Tensor& a, const Tensor& b) {
     return out;
 }
 
-Tensor matmul(const Tensor& a, const Tensor& b) {
-    require_ndim("matmul", "a", a, 2);
-    require_ndim("matmul", "b", b, 2);
-    const std::size_t M = a.shape()[0];
-    const std::size_t K = a.shape()[1];
-    const std::size_t N = b.shape()[1];
-    if (b.shape()[0] != K) {
-        throw std::invalid_argument("matmul: inner dimensions differ, " +
-                                    shape_to_string(a.shape()) + " x " +
-                                    shape_to_string(b.shape()));
-    }
+Tensor matmul_naive(const Tensor& a, const Tensor& b) {
+    const MatmulDims dims = check_matmul_shapes("matmul_naive", a, b);
+    const std::size_t M = dims.m;
+    const std::size_t K = dims.k;
+    const std::size_t N = dims.n;
 
     const float* A = a.data();
     const float* B = b.data();
@@ -91,6 +146,31 @@ Tensor matmul(const Tensor& a, const Tensor& b) {
             const float a_ik = A[i * K + k];
             for (std::size_t j = 0; j < N; ++j) {
                 C[i * N + j] += a_ik * B[k * N + j];
+            }
+        }
+    }
+    return out;
+}
+
+Tensor matmul(const Tensor& a, const Tensor& b) {
+    const MatmulDims dims = check_matmul_shapes("matmul", a, b);
+    const std::size_t M = dims.m;
+    const std::size_t K = dims.k;
+    const std::size_t N = dims.n;
+
+    Tensor out(Tensor::Shape{M, N});  // starts at zero, tiles accumulate into it
+
+    // Walk the output in tiles. The last tile in each direction may be
+    // smaller than the block size when a dimension is not a multiple of it;
+    // std::min clamps the tile end to the matrix edge.
+    for (std::size_t i0 = 0; i0 < M; i0 += kBlockM) {
+        const std::size_t i_end = std::min(i0 + kBlockM, M);
+        for (std::size_t k0 = 0; k0 < K; k0 += kBlockK) {
+            const std::size_t k_end = std::min(k0 + kBlockK, K);
+            for (std::size_t j0 = 0; j0 < N; j0 += kBlockN) {
+                const std::size_t j_end = std::min(j0 + kBlockN, N);
+                matmul_tile(a.data(), b.data(), out.data(), K, N, N, i0, i_end, k0, k_end, j0,
+                            j_end);
             }
         }
     }
