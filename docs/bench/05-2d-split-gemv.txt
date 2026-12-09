@@ -1,0 +1,139 @@
+CPU: 13th Gen Intel(R) Core(TM) i5-13450HX (6 P-cores w/ HT + 4 E-cores = 16 threads; WSL2 reports 8x2)
+Memory: 7 GiB visible to WSL2
+Build: Release (-O3 -DNDEBUG -march=native), OpenMP (libgomp, default env), KESTREL_SANITIZE=OFF, c++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+Packed matmul: 2D (ic, jr) tile split, MR=6 NR=16 MC=72 KC=256 NC=4080 | GEMV: 256-column chunks
+Command: ./build-release/bench/kestrel_bench --benchmark_filter='MatmulThreads|Gemv|Stream' --benchmark_repetitions=5 --benchmark_report_aggregates_only=true
+All benchmarks here use real (wall) time. BW = bytes per second (1 GB = 1e9 B); Stream* count bytes the STREAM way (see bench/bandwidth_bench.cpp).
+
+2026-12-09T15:57:36+00:00
+Running ./build-release/bench/kestrel_bench
+Run on (16 X 2611.2 MHz CPU s)
+CPU Caches:
+  L1 Data 48 KiB (x8)
+  L1 Instruction 32 KiB (x8)
+  L2 Unified 1280 KiB (x8)
+  L3 Unified 20480 KiB (x1)
+Load Average: 2.96, 1.87, 1.19
+--------------------------------------------------------------------------------------------------------------
+Benchmark                                                    Time             CPU   Iterations UserCounters...
+--------------------------------------------------------------------------------------------------------------
+BM_MatmulThreads/N:512/threads:1/real_time_mean           2.41 ms         2.63 ms            5 FLOPS=111.38G/s
+BM_MatmulThreads/N:512/threads:1/real_time_median         2.42 ms         2.64 ms            5 FLOPS=111.065G/s
+BM_MatmulThreads/N:512/threads:1/real_time_stddev        0.014 ms        0.016 ms            5 FLOPS=643.504M/s
+BM_MatmulThreads/N:512/threads:1/real_time_cv             0.58 %          0.59 %             5 FLOPS=0.58%
+BM_MatmulThreads/N:1024/threads:1/real_time_mean          16.6 ms         18.1 ms            5 FLOPS=129.534G/s
+BM_MatmulThreads/N:1024/threads:1/real_time_median        16.5 ms         18.0 ms            5 FLOPS=129.992G/s
+BM_MatmulThreads/N:1024/threads:1/real_time_stddev       0.108 ms        0.118 ms            5 FLOPS=839.367M/s
+BM_MatmulThreads/N:1024/threads:1/real_time_cv            0.65 %          0.65 %             5 FLOPS=0.65%
+BM_MatmulThreads/N:2048/threads:1/real_time_mean           134 ms          146 ms            5 FLOPS=128.478G/s
+BM_MatmulThreads/N:2048/threads:1/real_time_median         134 ms          146 ms            5 FLOPS=128.519G/s
+BM_MatmulThreads/N:2048/threads:1/real_time_stddev       0.646 ms        0.702 ms            5 FLOPS=621.229M/s
+BM_MatmulThreads/N:2048/threads:1/real_time_cv            0.48 %          0.48 %             5 FLOPS=0.48%
+BM_MatmulThreads/N:512/threads:6/real_time_mean          0.575 ms        0.627 ms            5 FLOPS=466.881G/s
+BM_MatmulThreads/N:512/threads:6/real_time_median        0.575 ms        0.627 ms            5 FLOPS=467.013G/s
+BM_MatmulThreads/N:512/threads:6/real_time_stddev        0.004 ms        0.005 ms            5 FLOPS=3.43282G/s
+BM_MatmulThreads/N:512/threads:6/real_time_cv             0.74 %          0.74 %             5 FLOPS=0.74%
+BM_MatmulThreads/N:1024/threads:6/real_time_mean          4.50 ms         4.91 ms            5 FLOPS=477.772G/s
+BM_MatmulThreads/N:1024/threads:6/real_time_median        4.48 ms         4.88 ms            5 FLOPS=479.779G/s
+BM_MatmulThreads/N:1024/threads:6/real_time_stddev       0.097 ms        0.106 ms            5 FLOPS=10.337G/s
+BM_MatmulThreads/N:1024/threads:6/real_time_cv            2.16 %          2.16 %             5 FLOPS=2.16%
+BM_MatmulThreads/N:2048/threads:6/real_time_mean          35.6 ms         38.8 ms            5 FLOPS=482.959G/s
+BM_MatmulThreads/N:2048/threads:6/real_time_median        35.8 ms         39.1 ms            5 FLOPS=479.288G/s
+BM_MatmulThreads/N:2048/threads:6/real_time_stddev       0.780 ms        0.850 ms            5 FLOPS=10.6075G/s
+BM_MatmulThreads/N:2048/threads:6/real_time_cv            2.19 %          2.19 %             5 FLOPS=2.20%
+BM_MatmulThreads/N:512/threads:16/real_time_mean         0.587 ms        0.632 ms            5 FLOPS=463.691G/s
+BM_MatmulThreads/N:512/threads:16/real_time_median       0.633 ms        0.674 ms            5 FLOPS=424.133G/s
+BM_MatmulThreads/N:512/threads:16/real_time_stddev       0.075 ms        0.075 ms            5 FLOPS=64.2311G/s
+BM_MatmulThreads/N:512/threads:16/real_time_cv           12.79 %         11.89 %             5 FLOPS=13.85%
+BM_MatmulThreads/N:1024/threads:16/real_time_mean         4.46 ms         4.84 ms            5 FLOPS=484.867G/s
+BM_MatmulThreads/N:1024/threads:16/real_time_median       4.44 ms         4.84 ms            5 FLOPS=483.386G/s
+BM_MatmulThreads/N:1024/threads:16/real_time_stddev      0.423 ms        0.421 ms            5 FLOPS=47.4359G/s
+BM_MatmulThreads/N:1024/threads:16/real_time_cv           9.48 %          8.70 %             5 FLOPS=9.78%
+BM_MatmulThreads/N:2048/threads:16/real_time_mean         29.7 ms         32.4 ms            5 FLOPS=579.925G/s
+BM_MatmulThreads/N:2048/threads:16/real_time_median       30.0 ms         32.7 ms            5 FLOPS=573.206G/s
+BM_MatmulThreads/N:2048/threads:16/real_time_stddev       2.00 ms         2.07 ms            5 FLOPS=38.8324G/s
+BM_MatmulThreads/N:2048/threads:16/real_time_cv           6.72 %          6.38 %             5 FLOPS=6.70%
+BM_Gemv/N:4096/threads:1/real_time_mean                   5041 us         5499 us            5 BW=13.3145G/s
+BM_Gemv/N:4096/threads:1/real_time_median                 5006 us         5461 us            5 BW=13.4059G/s
+BM_Gemv/N:4096/threads:1/real_time_stddev                 87.3 us         94.7 us            5 BW=225.627M/s
+BM_Gemv/N:4096/threads:1/real_time_cv                     1.73 %          1.72 %             5 BW=1.69%
+BM_Gemv/N:11008/threads:1/real_time_mean                 10171 us        11095 us            5 BW=17.7324G/s
+BM_Gemv/N:11008/threads:1/real_time_median               10185 us        11109 us            5 BW=17.7079G/s
+BM_Gemv/N:11008/threads:1/real_time_stddev                38.3 us         41.3 us            5 BW=66.8672M/s
+BM_Gemv/N:11008/threads:1/real_time_cv                    0.38 %          0.37 %             5 BW=0.38%
+BM_Gemv/N:4096/threads:2/real_time_mean                   2636 us         2875 us            5 BW=25.4696G/s
+BM_Gemv/N:4096/threads:2/real_time_median                 2630 us         2869 us            5 BW=25.5187G/s
+BM_Gemv/N:4096/threads:2/real_time_stddev                 50.9 us         55.7 us            5 BW=492.731M/s
+BM_Gemv/N:4096/threads:2/real_time_cv                     1.93 %          1.94 %             5 BW=1.93%
+BM_Gemv/N:11008/threads:2/real_time_mean                  7400 us         8073 us            5 BW=24.3737G/s
+BM_Gemv/N:11008/threads:2/real_time_median                7436 us         8112 us            5 BW=24.2552G/s
+BM_Gemv/N:11008/threads:2/real_time_stddev                74.7 us         81.8 us            5 BW=247.123M/s
+BM_Gemv/N:11008/threads:2/real_time_cv                    1.01 %          1.01 %             5 BW=1.01%
+BM_Gemv/N:4096/threads:4/real_time_mean                   1702 us         1856 us            5 BW=39.4411G/s
+BM_Gemv/N:4096/threads:4/real_time_median                 1704 us         1859 us            5 BW=39.3779G/s
+BM_Gemv/N:4096/threads:4/real_time_stddev                 18.1 us         19.7 us            5 BW=419.664M/s
+BM_Gemv/N:4096/threads:4/real_time_cv                     1.06 %          1.06 %             5 BW=1.06%
+BM_Gemv/N:11008/threads:4/real_time_mean                  4653 us         5076 us            5 BW=38.7725G/s
+BM_Gemv/N:11008/threads:4/real_time_median                4687 us         5114 us            5 BW=38.476G/s
+BM_Gemv/N:11008/threads:4/real_time_stddev                74.7 us         81.5 us            5 BW=625.861M/s
+BM_Gemv/N:11008/threads:4/real_time_cv                    1.60 %          1.60 %             5 BW=1.61%
+BM_Gemv/N:4096/threads:6/real_time_mean                   1434 us         1564 us            5 BW=46.8247G/s
+BM_Gemv/N:4096/threads:6/real_time_median                 1429 us         1559 us            5 BW=46.9463G/s
+BM_Gemv/N:4096/threads:6/real_time_stddev                 37.3 us         40.7 us            5 BW=1.20454G/s
+BM_Gemv/N:4096/threads:6/real_time_cv                     2.60 %          2.60 %             5 BW=2.57%
+BM_Gemv/N:11008/threads:6/real_time_mean                  4011 us         4375 us            5 BW=44.9716G/s
+BM_Gemv/N:11008/threads:6/real_time_median                4016 us         4381 us            5 BW=44.9114G/s
+BM_Gemv/N:11008/threads:6/real_time_stddev                33.3 us         36.2 us            5 BW=376.162M/s
+BM_Gemv/N:11008/threads:6/real_time_cv                    0.83 %          0.83 %             5 BW=0.84%
+BM_Gemv/N:4096/threads:8/real_time_mean                   1514 us         1651 us            5 BW=44.6048G/s
+BM_Gemv/N:4096/threads:8/real_time_median                 1436 us         1566 us            5 BW=46.7392G/s
+BM_Gemv/N:4096/threads:8/real_time_stddev                  135 us          147 us            5 BW=3.78037G/s
+BM_Gemv/N:4096/threads:8/real_time_cv                     8.93 %          8.93 %             5 BW=8.48%
+BM_Gemv/N:11008/threads:8/real_time_mean                  3752 us         4057 us            5 BW=48.1012G/s
+BM_Gemv/N:11008/threads:8/real_time_median                3755 us         4090 us            5 BW=48.0341G/s
+BM_Gemv/N:11008/threads:8/real_time_stddev                 112 us         71.3 us            5 BW=1.4199G/s
+BM_Gemv/N:11008/threads:8/real_time_cv                    2.97 %          1.76 %             5 BW=2.95%
+BM_Gemv/N:4096/threads:16/real_time_mean                  1569 us         1705 us            5 BW=42.798G/s
+BM_Gemv/N:4096/threads:16/real_time_median                1534 us         1673 us            5 BW=43.7578G/s
+BM_Gemv/N:4096/threads:16/real_time_stddev                53.5 us         55.0 us            5 BW=1.439G/s
+BM_Gemv/N:4096/threads:16/real_time_cv                    3.41 %          3.22 %             5 BW=3.36%
+BM_Gemv/N:11008/threads:16/real_time_mean                 3903 us         4257 us            5 BW=46.3133G/s
+BM_Gemv/N:11008/threads:16/real_time_median               3899 us         4252 us            5 BW=46.2532G/s
+BM_Gemv/N:11008/threads:16/real_time_stddev                203 us          221 us            5 BW=2.46333G/s
+BM_Gemv/N:11008/threads:16/real_time_cv                   5.20 %          5.18 %             5 BW=5.32%
+BM_StreamRead/threads:1/real_time_mean                    5.54 ms         6.04 ms            5 BW=24.2492G/s
+BM_StreamRead/threads:1/real_time_median                  5.54 ms         6.04 ms            5 BW=24.2238G/s
+BM_StreamRead/threads:1/real_time_stddev                 0.071 ms        0.077 ms            5 BW=310.907M/s
+BM_StreamRead/threads:1/real_time_cv                      1.28 %          1.28 %             5 BW=1.28%
+BM_StreamRead/threads:6/real_time_mean                    2.33 ms         2.54 ms            5 BW=57.6371G/s
+BM_StreamRead/threads:6/real_time_median                  2.29 ms         2.50 ms            5 BW=58.495G/s
+BM_StreamRead/threads:6/real_time_stddev                 0.094 ms        0.102 ms            5 BW=2.28146G/s
+BM_StreamRead/threads:6/real_time_cv                      4.01 %          4.01 %             5 BW=3.96%
+BM_StreamRead/threads:16/real_time_mean                   2.98 ms         3.25 ms            5 BW=45.7403G/s
+BM_StreamRead/threads:16/real_time_median                 3.06 ms         3.34 ms            5 BW=43.7954G/s
+BM_StreamRead/threads:16/real_time_stddev                0.395 ms        0.431 ms            5 BW=6.91357G/s
+BM_StreamRead/threads:16/real_time_cv                    13.26 %         13.26 %             5 BW=15.11%
+BM_StreamCopy/threads:1/real_time_mean                    11.7 ms         12.8 ms            5 BW=22.9353G/s
+BM_StreamCopy/threads:1/real_time_median                  11.7 ms         12.7 ms            5 BW=22.9797G/s
+BM_StreamCopy/threads:1/real_time_stddev                 0.128 ms        0.140 ms            5 BW=250.075M/s
+BM_StreamCopy/threads:1/real_time_cv                      1.10 %          1.10 %             5 BW=1.09%
+BM_StreamCopy/threads:6/real_time_mean                    5.87 ms         6.41 ms            5 BW=45.7122G/s
+BM_StreamCopy/threads:6/real_time_median                  5.82 ms         6.35 ms            5 BW=46.1101G/s
+BM_StreamCopy/threads:6/real_time_stddev                 0.080 ms        0.087 ms            5 BW=619.375M/s
+BM_StreamCopy/threads:6/real_time_cv                      1.36 %          1.36 %             5 BW=1.35%
+BM_StreamCopy/threads:16/real_time_mean                   8.31 ms         9.03 ms            5 BW=33.3359G/s
+BM_StreamCopy/threads:16/real_time_median                 7.72 ms         8.32 ms            5 BW=34.787G/s
+BM_StreamCopy/threads:16/real_time_stddev                 1.86 ms         2.06 ms            5 BW=5.86289G/s
+BM_StreamCopy/threads:16/real_time_cv                    22.38 %         22.77 %             5 BW=17.59%
+BM_StreamTriad/threads:1/real_time_mean                   14.3 ms         15.6 ms            5 BW=28.0942G/s
+BM_StreamTriad/threads:1/real_time_median                 14.3 ms         15.6 ms            5 BW=28.2176G/s
+BM_StreamTriad/threads:1/real_time_stddev                0.142 ms        0.155 ms            5 BW=276.477M/s
+BM_StreamTriad/threads:1/real_time_cv                     0.99 %          0.99 %             5 BW=0.98%
+BM_StreamTriad/threads:6/real_time_mean                   8.20 ms         8.95 ms            5 BW=49.1026G/s
+BM_StreamTriad/threads:6/real_time_median                 8.22 ms         8.96 ms            5 BW=49.0122G/s
+BM_StreamTriad/threads:6/real_time_stddev                0.184 ms        0.201 ms            5 BW=1.10431G/s
+BM_StreamTriad/threads:6/real_time_cv                     2.25 %          2.25 %             5 BW=2.25%
+BM_StreamTriad/threads:16/real_time_mean                  9.95 ms         10.8 ms            5 BW=40.5629G/s
+BM_StreamTriad/threads:16/real_time_median                9.74 ms         10.6 ms            5 BW=41.3592G/s
+BM_StreamTriad/threads:16/real_time_stddev               0.490 ms        0.533 ms            5 BW=1.9492G/s
+BM_StreamTriad/threads:16/real_time_cv                    4.93 %          4.91 %             5 BW=4.81%

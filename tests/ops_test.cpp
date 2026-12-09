@@ -164,58 +164,66 @@ class ThreadCountGuard {
     int saved_;
 };
 
-// Runs matmul with 1, 2, 4 and the maximum number of threads, checking each
-// against matmul_naive (same tolerance and reasoning as above).
+// Runs matmul on random m x k x n inputs with 1, 2, 4 and the maximum
+// number of threads, checking each result against matmul_naive (same
+// tolerance and reasoning as above).
 //
 // It also checks that every thread count gives bit-for-bit the same result as
 // one thread. That holds because each element of C is written by exactly one
 // thread per K block, and K blocks are separated by barriers, so the order of
 // operations per element never depends on the thread count. A data race
 // would very likely break this exact match.
-TEST(Ops, MatmulIsCorrectAtAnyThreadCount) {
+void check_matmul_at_all_thread_counts(std::size_t m, std::size_t k, std::size_t n, unsigned seed) {
+    SCOPED_TRACE("shape " + std::to_string(m) + "x" + std::to_string(k) + "x" + std::to_string(n));
     ThreadCountGuard guard;
     const int max_threads = kestrel::get_num_threads();
     const int thread_counts[] = {1, 2, 4, max_threads};
+    constexpr float kRelTol = 1e-4f;
 
-    struct Case {
-        std::size_t m;
-        std::size_t k;
-        std::size_t n;
-    };
+    const Tensor a = random_tensor({m, k}, seed);
+    const Tensor b = random_tensor({k, n}, seed + 1);
+    const Tensor expected = ops::matmul_naive(a, b);
+
+    kestrel::set_num_threads(1);
+    const Tensor single = ops::matmul(a, b);
+
+    for (int threads : thread_counts) {
+        SCOPED_TRACE(std::to_string(threads) + " threads");
+        kestrel::set_num_threads(threads);
+        const Tensor actual = ops::matmul(a, b);
+        ASSERT_EQ(actual.shape(), (Shape{m, n}));
+
+        for (std::size_t i = 0; i < expected.numel(); ++i) {
+            const float ref = expected.data()[i];
+            const float tol = kRelTol * std::max(1.0f, std::fabs(ref));
+            ASSERT_NEAR(actual.data()[i], ref, tol) << "element " << i;
+            ASSERT_EQ(actual.data()[i], single.data()[i]) << "element " << i;
+        }
+    }
+}
+
+TEST(Ops, MatmulIsCorrectAtAnyThreadCount) {
+    check_matmul_at_all_thread_counts(37, 53, 71, 500);
+    check_matmul_at_all_thread_counts(513, 257, 129, 502);
     // 1000^3 is the realistic size, but the naive reference takes ~25 s in a
     // Debug + ASan build (no optimization), so Debug uses a smaller shape that
     // still spans several MC, KC and NR blocks.
 #ifdef NDEBUG
-    const Case cases[] = {{37, 53, 71}, {513, 257, 129}, {1000, 1000, 1000}};
+    check_matmul_at_all_thread_counts(1000, 1000, 1000, 504);
 #else
-    const Case cases[] = {{37, 53, 71}, {513, 257, 129}, {300, 200, 250}};
+    check_matmul_at_all_thread_counts(300, 200, 250, 504);
 #endif
-    constexpr float kRelTol = 1e-4f;
+}
 
-    unsigned seed = 500;
-    for (const Case& c : cases) {
-        const Tensor a = random_tensor({c.m, c.k}, seed++);
-        const Tensor b = random_tensor({c.k, c.n}, seed++);
-        const Tensor expected = ops::matmul_naive(a, b);
-
-        kestrel::set_num_threads(1);
-        const Tensor single = ops::matmul(a, b);
-
-        for (int threads : thread_counts) {
-            SCOPED_TRACE(std::to_string(threads) + " threads on " + std::to_string(c.m) + "x" +
-                         std::to_string(c.k) + "x" + std::to_string(c.n));
-            kestrel::set_num_threads(threads);
-            const Tensor actual = ops::matmul(a, b);
-            ASSERT_EQ(actual.shape(), (Shape{c.m, c.n}));
-
-            for (std::size_t i = 0; i < expected.numel(); ++i) {
-                const float ref = expected.data()[i];
-                const float tol = kRelTol * std::max(1.0f, std::fabs(ref));
-                ASSERT_NEAR(actual.data()[i], ref, tol) << "element " << i;
-                ASSERT_EQ(actual.data()[i], single.data()[i]) << "element " << i;
-            }
-        }
-    }
+// M == 1 goes through the GEMV path. 1x7x33 has a scalar tail (33 is not a
+// multiple of 8); 4096x4096 and 4096x11008 are real decode sizes (attention
+// and MLP projections of a 7B-class model), the latter with a partial last
+// 256-column chunk.
+TEST(Ops, GemvIsCorrectAtAnyThreadCount) {
+    check_matmul_at_all_thread_counts(1, 1, 1, 600);
+    check_matmul_at_all_thread_counts(1, 7, 33, 602);
+    check_matmul_at_all_thread_counts(1, 4096, 4096, 604);
+    check_matmul_at_all_thread_counts(1, 4096, 11008, 606);
 }
 
 TEST(Threading, SetNumThreadsRejectsLessThanOne) {

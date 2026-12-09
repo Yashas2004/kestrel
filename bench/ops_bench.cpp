@@ -68,9 +68,36 @@ void BM_MatmulThreads(benchmark::State& state) {
 }
 BENCHMARK(BM_MatmulThreads)
     ->ArgNames({"N", "threads"})
-    ->ArgsProduct({{512, 1024, 2048}, {1, 2, 4, 6, 8, 12, 16}})
+    ->ArgsProduct({{512, 1024, 2048}, {1, 6, 16}})
     ->UseRealTime()
     ->Unit(benchmark::kMillisecond);
+
+// Decode-style GEMV through ops::matmul (M == 1): x[1, 4096] * W[4096, N].
+// Args are {N, threads}. W is 64 MiB (N = 4096) or 172 MiB (N = 11008), far
+// larger than L3, so this measures how fast W streams from memory. The BW
+// counter is weight bytes read per second (K * N * 4 per call); compare it
+// with BM_StreamRead.
+void BM_Gemv(benchmark::State& state) {
+    constexpr std::size_t k = 4096;
+    const auto n = static_cast<std::size_t>(state.range(0));
+    kestrel::set_num_threads(static_cast<int>(state.range(1)));
+    const Tensor x = random_tensor({1, k}, 6);
+    const Tensor w = random_tensor({k, n}, 7);
+
+    for (auto _ : state) {
+        Tensor y = ops::matmul(x, w);
+        benchmark::DoNotOptimize(y.data());
+    }
+
+    const double weight_bytes = static_cast<double>(k) * static_cast<double>(n) * sizeof(float);
+    state.counters["BW"] = benchmark::Counter(
+        weight_bytes * static_cast<double>(state.iterations()), benchmark::Counter::kIsRate);
+}
+BENCHMARK(BM_Gemv)
+    ->ArgNames({"N", "threads"})
+    ->ArgsProduct({{4096, 11008}, {1, 2, 4, 6, 8, 16}})
+    ->UseRealTime()
+    ->Unit(benchmark::kMicrosecond);
 
 void BM_Softmax(benchmark::State& state) {
     const Tensor x = random_tensor({64, 4096}, 3);

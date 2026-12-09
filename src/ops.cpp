@@ -136,6 +136,92 @@ Tensor matmul_blocked_impl(const Tensor& a, const Tensor& b, const MatmulDims& d
     return out;
 }
 
+// Below this many multiply-adds (M * N * K) matmul runs on one thread.
+// 64^3 = 262,144 multiply-adds take roughly 4 microseconds on one core at
+// ~120 GFLOP/s. Starting an OpenMP team and the barrier after every packed
+// block each cost a few microseconds, so threading a problem this size
+// spends about as long coordinating as computing.
+constexpr std::size_t kParallelMinWork = 64 * 64 * 64;
+
+// ---------------------------------------------------------------------------
+// GEMV fast path for M == 1 (one token during decode): y[1, N] = x[1, K] * W[K, N].
+//
+// Each weight is used exactly once, so there is no reuse for packing or
+// register blocking to exploit: the time is set by how fast W streams in from
+// memory. This path skips packing and just streams W.
+
+// Columns of y per work unit. A multiple of 64 floats (256 bytes, 4 cache
+// lines), so each unit reads 1 KiB contiguous runs of every W row.
+constexpr std::size_t kGemvChunk = 256;
+static_assert(kGemvChunk % 64 == 0, "kGemvChunk must be a multiple of 64 floats");
+
+// y[j0 : j0 + width] = x * W[:, j0 : j0 + width] (width <= kGemvChunk).
+//
+// The unit accumulates into a local 64-byte-aligned buffer and writes y once
+// at the end. Tensor storage is only guaranteed 16-byte alignment, so a
+// chunk boundary in y could fall inside a cache line; because each unit
+// touches y just once, two threads can never fight over a line of y inside
+// the K loop (no false sharing), whatever y's alignment.
+void gemv_chunk(const float* x, const float* W, std::size_t K, std::size_t N, std::size_t j0,
+                std::size_t width, float* y) {
+    alignas(64) float acc[kGemvChunk] = {};
+
+    for (std::size_t k = 0; k < K; ++k) {
+        const float x_k = x[k];
+        const float* w_row = W + k * N + j0;
+        std::size_t j = 0;
+#if defined(KESTREL_HAVE_AVX2_FMA)
+        const __m256 x_vec = _mm256_set1_ps(x_k);
+        for (; j + 8 <= width; j += 8) {
+            const __m256 w_vec = _mm256_loadu_ps(w_row + j);
+            const __m256 sum = _mm256_fmadd_ps(x_vec, w_vec, _mm256_load_ps(acc + j));
+            _mm256_store_ps(acc + j, sum);
+        }
+#endif
+        // Scalar tail (and the whole loop without AVX2/FMA).
+        for (; j < width; ++j) {
+            acc[j] += x_k * w_row[j];
+        }
+    }
+
+    for (std::size_t j = 0; j < width; ++j) {
+        y[j0 + j] = acc[j];
+    }
+}
+
+Tensor gemv_impl(const Tensor& a, const Tensor& b, const MatmulDims& dims) {
+    const std::size_t K = dims.k;
+    const std::size_t N = dims.n;
+    Tensor out(Tensor::Shape{1, N});
+    if (K == 0 || N == 0) {
+        return out;
+    }
+
+    const float* x = a.data();
+    const float* W = b.data();
+    float* y = out.data();
+    const std::size_t num_chunks = (N + kGemvChunk - 1) / kGemvChunk;
+    // Same threshold as matmul, counted in weights: below 64^3 = 262,144
+    // weights (1 MiB), W fits in L2/L3 and one thread finishes in a few
+    // microseconds, about the cost of starting the thread team.
+    [[maybe_unused]] const bool use_threads = K * N >= kParallelMinWork;
+
+    // Each thread owns whole column chunks of y for all of K, so threads
+    // never write the same output and need no synchronization. Chunk
+    // boundaries do not depend on the thread count, so results are
+    // bit-for-bit identical for any number of threads. dynamic, 1 for the
+    // same reason as matmul: P-cores and E-cores finish chunks at different
+    // speeds.
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1) if (use_threads)
+#endif
+    for (std::size_t chunk = 0; chunk < num_chunks; ++chunk) {
+        const std::size_t j0 = chunk * kGemvChunk;
+        gemv_chunk(x, W, K, N, j0, std::min(kGemvChunk, N - j0), y);
+    }
+    return out;
+}
+
 #if defined(KESTREL_HAVE_AVX2_FMA)
 
 // ---------------------------------------------------------------------------
@@ -284,13 +370,6 @@ void micro_kernel_edge(std::size_t kc, const float* a, const float* b, float* c,
         }
     }
 }
-
-// Below this many multiply-adds (M * N * K) matmul runs on one thread.
-// 64^3 = 262,144 multiply-adds take roughly 4 microseconds on one core at
-// ~120 GFLOP/s. Starting an OpenMP team and the barrier after every packed
-// block each cost a few microseconds, so threading a problem this size
-// spends about as long coordinating as computing.
-constexpr std::size_t kParallelMinWork = 64 * 64 * 64;
 
 Tensor matmul_packed_impl(const Tensor& a, const Tensor& b, const MatmulDims& dims) {
     const std::size_t M = dims.m;
@@ -479,6 +558,10 @@ Tensor matmul_blocked(const Tensor& a, const Tensor& b) {
 
 Tensor matmul(const Tensor& a, const Tensor& b) {
     const MatmulDims dims = check_matmul_shapes("matmul", a, b);
+    if (dims.m == 1) {
+        // A single row (decode): memory-bound, packing would only add work.
+        return gemv_impl(a, b, dims);
+    }
 #if defined(KESTREL_HAVE_AVX2_FMA)
     return matmul_packed_impl(a, b, dims);
 #else

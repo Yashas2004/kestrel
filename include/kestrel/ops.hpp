@@ -16,6 +16,8 @@ Tensor mul(const Tensor& a, const Tensor& b);
 // Matrix product of 2D tensors: [M, K] x [K, N] -> [M, N].
 // This is the one to use. With AVX2 + FMA available at compile time it runs a
 // packed 6x16 register-blocked micro-kernel; otherwise it uses matmul_blocked.
+// When a has one row (M == 1, e.g. decoding one token) it uses a separate
+// GEMV path that streams b without packing.
 Tensor matmul(const Tensor& a, const Tensor& b);
 
 // Cache-blocked matmul with a plain C++ inner loop (no packing, no intrinsics).
