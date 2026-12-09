@@ -1,7 +1,7 @@
 #pragma once
 
-// ggml / GGUF quantized block formats (Q8_0, Q4_0) and their matrix-vector
-// kernels.
+// ggml / GGUF quantized block formats (Q8_0, Q4_0, Q8_K) and their
+// matrix-vector kernels.
 
 #include <cstddef>
 #include <cstdint>
@@ -43,6 +43,18 @@ struct BlockQ4_0 {
 };
 static_assert(sizeof(BlockQ4_0) == 18, "BlockQ4_0 must match ggml's 18-byte block_q4_0");
 
+// A Q8_K block, the activation format of ggml's k-quant dot products: 256
+// values as int8 q with a float scale d (value = d * q), plus the sums of q
+// over each group of 16 (used to apply weight offsets). 292 bytes, ggml's
+// block_q8_K.
+constexpr std::size_t kQK_K = 256;
+struct BlockQ8_K {
+    float d;
+    std::int8_t qs[kQK_K];
+    std::int16_t bsums[kQK_K / 16];
+};
+static_assert(sizeof(BlockQ8_K) == 292, "BlockQ8_K must match ggml's 292-byte block_q8_K");
+
 namespace ops {
 
 // True if the library was built with the AVX2 Q8_0 kernels, false if it
@@ -65,6 +77,13 @@ float dot_q8_0(const BlockQ8_0* x, const BlockQ8_0* y, std::size_t n_blocks);
 // and an activation x already quantized with quantize_row_q8_0. Rows are
 // split across threads.
 void matvec_q8_0(const BlockQ8_0* W, const BlockQ8_0* x, float* y, std::size_t out, std::size_t in);
+
+// Quantizes n floats (n a multiple of 256) into n / 256 Q8_K blocks exactly
+// as ggml's quantize_row_q8_K (on x86, its reference code): max is the value
+// with the largest magnitude (the first, on ties), iscale = -127 / max,
+// q = min(127, round(iscale * x)) rounding half to even, d = 1 / iscale. An
+// all-zero block gets d = 0 and zero quants and sums.
+void quantize_row_q8_K(const float* x, BlockQ8_K* y, std::size_t n);
 
 // Q4_0 to floats, as ggml's dequantize_row_q4_0: y = (q - 8) * d, for n
 // values (n a multiple of 32).

@@ -173,6 +173,57 @@ void dequantize_row_q8_0(const BlockQ8_0* x, float* y, std::size_t n) {
     }
 }
 
+namespace {
+
+// ggml's nearest_int: adding 1.5 * 2^23 leaves round(value) in the low
+// mantissa bits, rounded in the current mode (to nearest, ties to even).
+// Valid for |value| <= 2^22.
+int nearest_int(float value) {
+    const float shifted = value + 12582912.0f;
+    std::int32_t bits = 0;
+    std::memcpy(&bits, &shifted, sizeof(bits));
+    return (bits & 0x007FFFFF) - 0x00400000;
+}
+
+}  // namespace
+
+void quantize_row_q8_K(const float* x, BlockQ8_K* y, std::size_t n) {
+    const std::size_t blocks = n / kQK_K;
+    for (std::size_t b = 0; b < blocks; ++b) {
+        const float* xb = x + b * kQK_K;
+        float max = 0.0f;
+        float amax = 0.0f;
+        for (std::size_t i = 0; i < kQK_K; ++i) {
+            const float magnitude = std::fabs(xb[i]);
+            if (magnitude > amax) {
+                amax = magnitude;
+                max = xb[i];
+            }
+        }
+        if (amax == 0.0f) {
+            y[b].d = 0.0f;
+            std::memset(y[b].qs, 0, sizeof(y[b].qs));
+            std::memset(y[b].bsums, 0, sizeof(y[b].bsums));
+            continue;
+        }
+        // The product and the add in nearest_int are separate roundings, as
+        // in ggml (built without FMA contraction for this function).
+        const float iscale = -127.0f / max;
+        for (std::size_t i = 0; i < kQK_K; ++i) {
+            const int q = nearest_int(iscale * xb[i]);
+            y[b].qs[i] = static_cast<std::int8_t>(q < 127 ? q : 127);
+        }
+        for (std::size_t group = 0; group < kQK_K / 16; ++group) {
+            int sum = 0;
+            for (std::size_t i = 0; i < 16; ++i) {
+                sum += y[b].qs[group * 16 + i];
+            }
+            y[b].bsums[group] = static_cast<std::int16_t>(sum);
+        }
+        y[b].d = 1.0f / iscale;
+    }
+}
+
 void dequantize_row_q4_0(const BlockQ4_0* x, float* y, std::size_t n) {
     const std::size_t blocks = n / kQ4_0BlockValues;
     const std::size_t half = kQ4_0BlockValues / 2;

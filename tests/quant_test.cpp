@@ -16,6 +16,7 @@ namespace {
 
 using kestrel::BlockQ4_0;
 using kestrel::BlockQ8_0;
+using kestrel::BlockQ8_K;
 using kestrel::kQ8_0BlockValues;
 namespace ops = kestrel::ops;
 
@@ -353,6 +354,68 @@ TEST(Q4_0, DotMatchesPortableExactly) {
         EXPECT_EQ(bits_of(ops::dot_q4_0_q8_0(x.data(), y.data(), n_blocks)),
                   bits_of(ops::dot_q4_0_q8_0_portable(x.data(), y.data(), n_blocks)))
             << n_blocks << " blocks";
+    }
+}
+
+TEST(Q8_K, ScaleSignTiesAndSums) {
+    // max is the value of largest magnitude, the first one on ties: -2 at
+    // index 5 (the 2 at index 9 comes later). iscale = -127 / -2 = 63.5.
+    std::vector<float> x(256, 0.0f);
+    x[5] = -2.0f;
+    x[9] = 2.0f;
+    x[17] = 1.0f;   // 63.5: halfway, rounds to the even 64
+    x[18] = -1.0f;  // -63.5 -> -64
+    x[19] = 0.03f;  // 1.905 -> 2
+    BlockQ8_K block{};
+    ops::quantize_row_q8_K(x.data(), &block, 256);
+    EXPECT_EQ(bits_of(block.d), bits_of(1.0f / (-127.0f / -2.0f)));
+    EXPECT_EQ(block.qs[5], -127);
+    EXPECT_EQ(block.qs[9], 127);
+    EXPECT_EQ(block.qs[17], 64);
+    EXPECT_EQ(block.qs[18], -64);
+    EXPECT_EQ(block.qs[19], 2);
+    EXPECT_EQ(block.bsums[0], 0);  // -127 + 127
+    EXPECT_EQ(block.bsums[1], 2);  // 64 - 64 + 2
+    for (std::size_t g = 2; g < 16; ++g) {
+        EXPECT_EQ(block.bsums[g], 0);
+    }
+}
+
+// iscale * x is rounded to float before the rounding add, as in ggml: here
+// the exact product is -26.5000010..., which rounds to the float -26.5, a
+// tie that goes to the even -26. A fused multiply-add would skip the first
+// rounding and give -27 (quant.cpp is built with -ffp-contract=off for this).
+TEST(Q8_K, ProductIsRoundedBeforeRounding) {
+    std::vector<float> x(256, 0.0f);
+    x[0] = 12.7f;
+    x[1] = 2.65f;
+    const float iscale = -127.0f / 12.7f;
+    ASSERT_EQ(iscale * x[1], -26.5f);  // the test only means something if this holds
+    ASSERT_NE(std::fma(iscale, x[1], 12582912.0f), -26.5f + 12582912.0f);
+    BlockQ8_K block{};
+    ops::quantize_row_q8_K(x.data(), &block, 256);
+    EXPECT_EQ(block.qs[1], -26);
+}
+
+TEST(Q8_K, ZeroBlockAndRoundTrip) {
+    std::vector<float> x = random_floats(512, 50, 3.0f);
+    std::fill(x.begin(), x.begin() + 256, 0.0f);  // first block all zero
+    std::vector<BlockQ8_K> blocks(2);
+    ops::quantize_row_q8_K(x.data(), blocks.data(), 512);
+    EXPECT_EQ(blocks[0].d, 0.0f);
+    for (std::size_t g = 0; g < 16; ++g) {
+        EXPECT_EQ(blocks[0].bsums[g], 0);
+    }
+    // Each value comes back within half a step |d| (plus float rounding).
+    const float step = std::fabs(blocks[1].d);
+    int sum = 0;
+    for (std::size_t i = 0; i < 256; ++i) {
+        EXPECT_LE(std::fabs(blocks[1].d * blocks[1].qs[i] - x[256 + i]), 0.5f * step * 1.001f) << i;
+        sum += blocks[1].qs[i];
+        if (i % 16 == 15) {
+            EXPECT_EQ(blocks[1].bsums[i / 16], sum) << i;
+            sum = 0;
+        }
     }
 }
 

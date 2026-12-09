@@ -61,6 +61,11 @@ add_library(kestrel
     src/sampler.cpp
     src/chat.cpp)
 target_include_directories(kestrel PUBLIC include)
+# quant.cpp must not fuse a multiply and an add into one FMA unless it says
+# so (std::fma, _mm256_fmadd_ps): ggml's quantize_row_q8_K rounds iscale * x
+# before adding its rounding constant, and a fused version rounds some ties
+# the other way. GCC contracts by default in C++, even with -std=c++20.
+set_source_files_properties(src/quant.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 target_link_libraries(kestrel PRIVATE kestrel_warnings kestrel_sanitizers kestrel_native)
 
 # --- OpenMP threads -------------------------------------------------------
