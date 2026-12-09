@@ -289,9 +289,7 @@ void micro_kernel_edge(std::size_t kc, const float* a, const float* b, float* c,
 // 64^3 = 262,144 multiply-adds take roughly 4 microseconds on one core at
 // ~120 GFLOP/s. Starting an OpenMP team and the barrier after every packed
 // block each cost a few microseconds, so threading a problem this size
-// spends about as long coordinating as computing. Below it there is also
-// little to split: work is divided by MC = 72 rows of A, so any M <= 72 is a
-// single block that only one thread can take.
+// spends about as long coordinating as computing.
 constexpr std::size_t kParallelMinWork = 64 * 64 * 64;
 
 Tensor matmul_packed_impl(const Tensor& a, const Tensor& b, const MatmulDims& dims) {
@@ -309,10 +307,31 @@ Tensor matmul_packed_impl(const Tensor& a, const Tensor& b, const MatmulDims& di
     float* C = out.data();
 
     const std::size_t kc_max = std::min(kKC, K);
+    const std::size_t num_a_panels = (M + kMR - 1) / kMR;
     const std::size_t num_ic_blocks = (M + kMC - 1) / kMC;
     [[maybe_unused]] const bool use_threads = M * N * K >= kParallelMinWork;
 
-    // Packed B is shared: all threads pack it together, then all read it.
+    // Both packed buffers are shared by all threads.
+    //
+    // Work is split over (ic, jr) tile pairs, so several threads work on the
+    // same MC-row block of A at once, each against a different NR-wide panel
+    // of B. Two ways to give them packed A:
+    //
+    //   (a) each thread packs the A block of whatever tile it takes into a
+    //       private buffer. With dynamic scheduling, consecutive tiles of
+    //       one A block go to different threads, so the same A block gets
+    //       repacked up to ceil(N / NR) times per K block: wasted copying
+    //       that grows with N.
+    //   (b) all threads pack all of A for the current K block together, once,
+    //       then compute. Every A element is packed exactly once. The cost is
+    //       a shared buffer of round_up(M, MR) x KC floats (M KiB, e.g. 2 MiB
+    //       for M = 2048) that lives in L3 instead of each core's L2; the
+    //       72 KiB block a tile actually uses is pulled into that core's L2
+    //       on first use and reused for the tile's whole ir loop.
+    //
+    // We use (b): it never does redundant work, and the extra memory is small
+    // next to the matrices themselves.
+    AlignedBuffer packed_a(num_a_panels * kMR * kc_max);
     AlignedBuffer packed_b(kc_max * round_up(std::min(kNC, N), kNR));
 
     // One parallel region for the whole call. Every thread runs the jc and pc
@@ -322,24 +341,20 @@ Tensor matmul_packed_impl(const Tensor& a, const Tensor& b, const MatmulDims& di
 #pragma omp parallel if (use_threads)
 #endif
     {
-        // Each thread packs its own MC x KC block of A, so it needs its own
-        // buffer. (An allocation failure here would call std::terminate,
-        // since exceptions cannot leave an OpenMP region; at 72 KiB per
-        // thread that is not a practical concern.)
-        AlignedBuffer packed_a(round_up(std::min(kMC, M), kMR) * kc_max);
-
         for (std::size_t jc = 0; jc < N; jc += kNC) {
             const std::size_t nc = std::min(kNC, N - jc);
             const std::size_t num_b_panels = (nc + kNR - 1) / kNR;
+            const std::size_t num_tiles = num_ic_blocks * num_b_panels;
 
             for (std::size_t pc = 0; pc < K; pc += kKC) {
                 const std::size_t kc = std::min(kKC, K - pc);
 
-                // Pack B cooperatively, one NR-wide panel per iteration.
-                // The implicit barrier at the end means every panel is
-                // finished before any thread starts reading packed_b.
+                // Pack B and A cooperatively, one panel per iteration. The B
+                // loop has nowait because packing A does not depend on it; the
+                // barrier at the end of the A loop then guarantees both are
+                // complete before any thread starts computing.
 #ifdef _OPENMP
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
 #endif
                 for (std::size_t panel = 0; panel < num_b_panels; ++panel) {
                     const std::size_t j0 = panel * kNR;
@@ -347,42 +362,52 @@ Tensor matmul_packed_impl(const Tensor& a, const Tensor& b, const MatmulDims& di
                                  packed_b.get() + panel * kc * kNR);
                 }
 
-                // Each MC-row block of C is computed by one thread.
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+                for (std::size_t panel = 0; panel < num_a_panels; ++panel) {
+                    const std::size_t i0 = panel * kMR;
+                    pack_a(A + i0 * K + pc, K, std::min(kMR, M - i0), kc,
+                           packed_a.get() + panel * kc * kMR);
+                }
+
+                // Each tile is one MC-row block of A times one NR-wide panel
+                // of B, and writes its own MC x NR block of C. Tiles are
+                // numbered row-block by row-block, so threads that pick up
+                // neighbouring tiles share the same A block.
                 //
-                // dynamic, 1: a thread takes the next block as soon as it
+                // dynamic, 1: a thread takes the next tile as soon as it
                 // finishes one. This CPU mixes fast P-cores with slower
                 // E-cores (and hyperthreads that share a core's FMA units),
-                // so equal-sized blocks finish at very different times.
+                // so equal-sized tiles finish at very different times.
                 // schedule(static) would give each thread a fixed equal share
                 // up front, and every thread would then wait at the barrier
-                // for the slowest core to finish its share. The cost of
-                // dynamic is one atomic counter update per 72-row block,
-                // which is tiny next to the block's work.
+                // for the slowest core to finish its share. With many small
+                // tiles (N = 512 gives 8 x 32 = 256 of them) dynamic can keep
+                // every core busy until the end. Its cost is one atomic
+                // counter update per tile, tiny next to the tile's work.
                 //
                 // The implicit barrier at the end also matters: no thread
-                // may repack B for the next pc while others still read it.
+                // may repack A or B for the next pc while others still read it.
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic, 1)
 #endif
-                for (std::size_t block = 0; block < num_ic_blocks; ++block) {
-                    const std::size_t ic = block * kMC;
+                for (std::size_t tile = 0; tile < num_tiles; ++tile) {
+                    const std::size_t ic = (tile / num_b_panels) * kMC;
+                    const std::size_t jr = (tile % num_b_panels) * kNR;
                     const std::size_t mc = std::min(kMC, M - ic);
-                    pack_a(A + ic * K + pc, K, mc, kc, packed_a.get());
+                    const std::size_t nr = std::min(kNR, nc - jr);
+                    const float* b_panel = packed_b.get() + (jr / kNR) * kc * kNR;
 
-                    for (std::size_t jr = 0; jr < nc; jr += kNR) {
-                        const std::size_t nr = std::min(kNR, nc - jr);
-                        const float* b_panel = packed_b.get() + (jr / kNR) * kc * kNR;
+                    for (std::size_t ir = 0; ir < mc; ir += kMR) {
+                        const std::size_t mr = std::min(kMR, mc - ir);
+                        const float* a_panel = packed_a.get() + ((ic + ir) / kMR) * kc * kMR;
+                        float* c_block = C + (ic + ir) * N + (jc + jr);
 
-                        for (std::size_t ir = 0; ir < mc; ir += kMR) {
-                            const std::size_t mr = std::min(kMR, mc - ir);
-                            const float* a_panel = packed_a.get() + (ir / kMR) * kc * kMR;
-                            float* c_block = C + (ic + ir) * N + (jc + jr);
-
-                            if (mr == kMR && nr == kNR) {
-                                micro_kernel_6x16(kc, a_panel, b_panel, c_block, N);
-                            } else {
-                                micro_kernel_edge(kc, a_panel, b_panel, c_block, N, mr, nr);
-                            }
+                        if (mr == kMR && nr == kNR) {
+                            micro_kernel_6x16(kc, a_panel, b_panel, c_block, N);
+                        } else {
+                            micro_kernel_edge(kc, a_panel, b_panel, c_block, N, mr, nr);
                         }
                     }
                 }

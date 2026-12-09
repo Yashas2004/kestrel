@@ -182,7 +182,14 @@ TEST(Ops, MatmulIsCorrectAtAnyThreadCount) {
         std::size_t k;
         std::size_t n;
     };
+    // 1000^3 is the realistic size, but the naive reference takes ~25 s in a
+    // Debug + ASan build (no optimization), so Debug uses a smaller shape that
+    // still spans several MC, KC and NR blocks.
+#ifdef NDEBUG
     const Case cases[] = {{37, 53, 71}, {513, 257, 129}, {1000, 1000, 1000}};
+#else
+    const Case cases[] = {{37, 53, 71}, {513, 257, 129}, {300, 200, 250}};
+#endif
     constexpr float kRelTol = 1e-4f;
 
     unsigned seed = 500;
