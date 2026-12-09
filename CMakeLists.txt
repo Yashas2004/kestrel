@@ -12,15 +12,31 @@ add_library(kestrel_warnings INTERFACE)
 target_compile_options(kestrel_warnings INTERFACE
     -Wall -Wextra -Wpedantic -Wshadow -Werror)
 
+# --- Sanitizers: AddressSanitizer + UndefinedBehaviorSanitizer -----------
+# On by default for Debug builds; turn off with -DKESTREL_SANITIZE=OFF.
+if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+    set(KESTREL_SANITIZE_DEFAULT ON)
+else()
+    set(KESTREL_SANITIZE_DEFAULT OFF)
+endif()
+option(KESTREL_SANITIZE "Build with ASan and UBSan" ${KESTREL_SANITIZE_DEFAULT})
+
+add_library(kestrel_sanitizers INTERFACE)
+if(KESTREL_SANITIZE)
+    set(KESTREL_SANITIZER_FLAGS -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_compile_options(kestrel_sanitizers INTERFACE ${KESTREL_SANITIZER_FLAGS})
+    target_link_options(kestrel_sanitizers INTERFACE ${KESTREL_SANITIZER_FLAGS})
+endif()
+
 # --- The core library ----------------------------------------------------
 add_library(kestrel
     src/version.cpp)
 target_include_directories(kestrel PUBLIC include)
-target_link_libraries(kestrel PRIVATE kestrel_warnings)
+target_link_libraries(kestrel PRIVATE kestrel_warnings kestrel_sanitizers)
 
 # --- Command-line program ------------------------------------------------
 add_executable(kestrel_cli src/main.cpp)
-target_link_libraries(kestrel_cli PRIVATE kestrel kestrel_warnings)
+target_link_libraries(kestrel_cli PRIVATE kestrel kestrel_warnings kestrel_sanitizers)
 
 # --- Tests (GoogleTest) --------------------------------------------------
 include(FetchContent)
