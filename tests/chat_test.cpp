@@ -12,7 +12,10 @@
 #include "gguf_builder.hpp"
 #include "golden.hpp"
 #include "kestrel/gguf.hpp"
+#include "kestrel/model.hpp"
+#include "kestrel/sampler.hpp"
 #include "kestrel/tokenizer.hpp"
+#include "kestrel/transformer.hpp"
 
 namespace kt = kestrel::test;
 using kestrel::ChatMessage;
@@ -129,6 +132,132 @@ TEST_F(TinyLlamaChatTest, EosIsInsertedByIdNotParsedFromText) {
 TEST_F(TinyLlamaChatTest, RejectsUnknownRole) {
     const ChatTemplate chat = ChatTemplate::from_gguf(*file_);
     EXPECT_THROW(chat.encode(*tokenizer_, {{"tool", "x"}}, true), std::invalid_argument);
+}
+
+// --- ChatSession ------------------------------------------------------------
+//
+// These use stories15M, which is not a chat model, but is small enough for
+// every build: what is checked is the session's bookkeeping, which does not
+// depend on the replies making sense. The vocabulary is Llama's, so the
+// template encodes as for TinyLlama.
+
+using kestrel::ChatSession;
+using Reply = ChatSession::Reply;
+
+class ChatSessionTest : public ::testing::Test {
+   protected:
+    void SetUp() override {
+        if (!kt::model_files_present()) {
+            GTEST_SKIP() << "missing models/ files (run tools/download_models.sh)";
+        }
+        model_ = std::make_unique<kestrel::Model>(kt::kModelPath);
+        tokenizer_ =
+            std::make_unique<kestrel::Tokenizer>(kt::kTokenizerPath, model_->config().vocab_size);
+    }
+    std::unique_ptr<kestrel::Transformer> transformer(std::size_t ctx = 0) const {
+        return std::make_unique<kestrel::Transformer>(model_->config(), model_->weights(), ctx);
+    }
+    const ChatTemplate chat_{kTinyLlamaTemplate};
+    std::unique_ptr<kestrel::Model> model_;
+    std::unique_ptr<kestrel::Tokenizer> tokenizer_;
+};
+
+// Keeping the KV cache across turns must give exactly the reply that
+// feeding the whole conversation from position 0 gives.
+TEST_F(ChatSessionTest, SecondTurnMatchesWholeConversationFromScratch) {
+    const auto t = transformer();
+    kestrel::Sampler greedy(model_->config().vocab_size);
+    ChatSession session(*t, *tokenizer_, chat_, greedy, "You tell stories.");
+    std::string streamed;
+    const Reply first =
+        session.send("Tell me about a cat.", 20, [&](std::string_view text) { streamed += text; });
+    ASSERT_EQ(first.end, Reply::End::MaxTokens);
+    ASSERT_EQ(first.tokens.size(), 20u);
+    EXPECT_FALSE(streamed.empty());
+
+    const std::vector<int> turn1 = chat_.encode(
+        *tokenizer_, {{"system", "You tell stories."}, {"user", "Tell me about a cat."}}, true);
+    // The last reply token is chosen but not yet forwarded.
+    EXPECT_EQ(session.position(), turn1.size() + first.tokens.size() - 1);
+
+    const Reply second = session.send("And a dog?", 16);
+    ASSERT_EQ(second.end, Reply::End::MaxTokens);
+
+    // The same conversation, all at once: the reply is closed by EOS, then
+    // the next message follows.
+    std::vector<int> whole = turn1;
+    whole.insert(whole.end(), first.tokens.begin(), first.tokens.end());
+    whole.push_back(tokenizer_->eos_id());
+    const std::vector<int> turn2 = chat_.encode(*tokenizer_, {{"user", "And a dog?"}}, true, true);
+    whole.insert(whole.end(), turn2.begin(), turn2.end());
+    const auto fresh = transformer();
+    const std::vector<int> tokens =
+        kestrel::generate_greedy(*fresh, whole, whole.size() - 1 + second.tokens.size(), {}, {});
+    EXPECT_EQ(
+        std::vector<int>(tokens.begin() + static_cast<std::ptrdiff_t>(whole.size()), tokens.end()),
+        second.tokens);
+    EXPECT_EQ(session.position(), whole.size() + second.tokens.size() - 1);
+}
+
+TEST_F(ChatSessionTest, ContextLimitIsAClearErrorAndResetRecovers) {
+    const std::size_t ctx = 48;
+    const auto t = transformer(ctx);
+    kestrel::Sampler greedy(model_->config().vocab_size);
+    ChatSession session(*t, *tokenizer_, chat_, greedy);
+    EXPECT_EQ(session.context_size(), ctx);
+
+    // A message that cannot fit is refused before anything is forwarded.
+    const std::string long_message(200, 'a');
+    EXPECT_THROW(session.send(long_message), kestrel::ContextFullError);
+    EXPECT_EQ(session.position(), 0u);
+
+    // Short messages are answered until the context runs out; then the
+    // next one is refused with a clear message.
+    bool saw_context_full_reply = false;
+    bool refused = false;
+    for (int turn = 0; turn < 10 && !refused; ++turn) {
+        try {
+            const Reply reply = session.send("Hi");
+            ASSERT_LE(session.position(), ctx);
+            if (reply.end == Reply::End::ContextFull) {
+                saw_context_full_reply = true;
+                EXPECT_EQ(session.position(), ctx);
+            }
+        } catch (const kestrel::ContextFullError& e) {
+            refused = true;
+            EXPECT_NE(std::string(e.what()).find("context full"), std::string::npos);
+            EXPECT_NE(std::string(e.what()).find("/reset"), std::string::npos);
+        }
+    }
+    ASSERT_TRUE(refused);
+    EXPECT_TRUE(saw_context_full_reply);
+    const std::size_t full_position = session.position();
+
+    // Once full, a send fails and leaves the session as it was.
+    EXPECT_THROW(session.send("Hi"), kestrel::ContextFullError);
+    EXPECT_EQ(session.position(), full_position);
+
+    session.reset();
+    EXPECT_EQ(session.position(), 0u);
+    const Reply after_reset = session.send("Hi", 4);
+    EXPECT_EQ(after_reset.tokens.size(), 4u);
+}
+
+TEST_F(ChatSessionTest, ResetStartsTheSameConversationAgain) {
+    const auto t = transformer();
+    kestrel::Sampler greedy(model_->config().vocab_size);
+    ChatSession session(*t, *tokenizer_, chat_, greedy);
+    const Reply a = session.send("Once upon a time", 12);
+    session.send("Then what?", 12);
+    session.reset();
+    const Reply b = session.send("Once upon a time", 12);
+    EXPECT_EQ(a.tokens, b.tokens);
+}
+
+TEST_F(ChatSessionTest, RejectsSamplerForAnotherVocabulary) {
+    const auto t = transformer();
+    kestrel::Sampler wrong(100);
+    EXPECT_THROW(ChatSession(*t, *tokenizer_, chat_, wrong), std::invalid_argument);
 }
 
 }  // namespace

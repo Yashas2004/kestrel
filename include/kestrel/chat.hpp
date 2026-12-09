@@ -1,5 +1,8 @@
 #pragma once
 
+#include <cstddef>
+#include <functional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -7,7 +10,9 @@
 namespace kestrel {
 
 class GgufFile;
+class Sampler;
 class Tokenizer;
+class Transformer;
 
 struct ChatMessage {
     std::string role;  // "system", "user" or "assistant"
@@ -58,6 +63,67 @@ class ChatTemplate {
 
    private:
     Kind kind_ = Kind::Zephyr;
+};
+
+// Thrown by ChatSession::send() when a message does not fit in the context
+// that is left. The session is unchanged; reset() starts over.
+class ContextFullError : public std::runtime_error {
+   public:
+    using std::runtime_error::runtime_error;
+};
+
+// A multi-turn conversation that keeps the KV cache between turns: each
+// send() forwards only the tokens that are new since the last one (the end
+// of the previous reply, the new user message and the assistant header),
+// then generates the reply.
+//
+// The Transformer, Tokenizer and Sampler must outlive the session, and the
+// Transformer must not be used for anything else while it is in use.
+class ChatSession {
+   public:
+    ChatSession(Transformer& transformer, const Tokenizer& tokenizer, ChatTemplate chat_template,
+                Sampler& sampler, std::string system_prompt = {});
+
+    struct Reply {
+        enum class End {
+            Stop,         // the model generated a stop token (EOS)
+            MaxTokens,    // max_tokens reached
+            ContextFull,  // no position left for the next token
+        };
+        std::vector<int> tokens;  // the reply, without the stop token
+        End end = End::Stop;
+    };
+
+    // Sends the user's message (on the first turn after the system prompt,
+    // if any) and generates the reply, at most `max_tokens` tokens (0: no
+    // limit but the context). on_text receives the reply's text as it is
+    // generated, piece by piece (pieces that run.c would not print, such as
+    // lone bytes, are skipped).
+    //
+    // Throws ContextFullError, before anything is forwarded, if the new
+    // tokens leave no position for a reply.
+    Reply send(const std::string& message, std::size_t max_tokens = 0,
+               const std::function<void(std::string_view text)>& on_text = {});
+
+    // Forgets the conversation (the system prompt stays). The next send()
+    // starts again at position 0.
+    void reset();
+
+    // Positions of the KV cache in use, and in all.
+    std::size_t position() const { return position_; }
+    std::size_t context_size() const;
+
+   private:
+    Transformer& transformer_;
+    const Tokenizer& tokenizer_;
+    ChatTemplate template_;
+    Sampler& sampler_;
+    std::string system_prompt_;
+    std::size_t position_ = 0;
+    bool started_ = false;
+    // Tokens of the conversation not yet forwarded: the previous reply's
+    // last token (if it did not stop on EOS) and the EOS that closes it.
+    std::vector<int> pending_;
 };
 
 }  // namespace kestrel

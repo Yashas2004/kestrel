@@ -5,6 +5,7 @@
 //               --prompt "Once upon a time" --steps 256 [--threads N]
 //   kestrel_cli --model models/tinyllama-1.1b-chat-v1.0.Q8_0.gguf
 //               --prompt "Once upon a time" --steps 68
+//   kestrel_cli --model models/tinyllama-1.1b-chat-v1.0.Q8_0.gguf --chat
 //
 // Generates greedily, or samples with --temp/--top-p/--seed exactly as run.c
 // does, streaming text to stdout as each token is chosen. At
@@ -19,11 +20,13 @@
 #include <ctime>
 #include <exception>
 #include <fstream>
+#include <iostream>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "kestrel/chat.hpp"
 #include "kestrel/gguf.hpp"
 #include "kestrel/gguf_model.hpp"
 #include "kestrel/model.hpp"
@@ -58,6 +61,10 @@ void print_usage(std::FILE* out) {
                  "  --top-p P         nucleus sampling threshold in [0, 1] (default 0.9;\n"
                  "                    0 or 1 samples from the whole distribution)\n"
                  "  --seed N          RNG seed for sampling (default 0: the current time)\n"
+                 "  --chat            interactive chat with the model's chat template (GGUF);\n"
+                 "                    --steps then limits each reply (0: no limit). In chat,\n"
+                 "                    /reset starts a new conversation, /exit quits\n"
+                 "  --system TEXT     system prompt for --chat (default: none)\n"
                  "  --debug-logits    print token ids, and the top-2 logits at every\n"
                  "                    generated step, to stderr\n"
                  "  --version         print the version and exit\n",
@@ -77,6 +84,8 @@ struct Options {
     unsigned long long seed = 0;  // 0: the current time, as run.c
     bool debug_logits = false;
     kestrel::ops::KVType kv_type = kestrel::ops::KVType::F32;
+    bool chat = false;
+    std::string system_prompt;
 };
 
 long parse_count(const char* flag, const char* text) {
@@ -115,6 +124,10 @@ bool parse_args(int argc, char** argv, Options& options) {
             options.debug_logits = true;
             continue;
         }
+        if (arg == "--chat") {
+            options.chat = true;
+            continue;
+        }
         if (i + 1 >= argc) {
             throw std::invalid_argument("missing value for " + std::string(arg));
         }
@@ -125,6 +138,8 @@ bool parse_args(int argc, char** argv, Options& options) {
             options.tokenizer = value;
         } else if (arg == "--prompt") {
             options.prompt = value;
+        } else if (arg == "--system") {
+            options.system_prompt = value;
         } else if (arg == "--steps") {
             options.steps = parse_count("--steps", value);
         } else if (arg == "--ctx") {
@@ -163,6 +178,12 @@ bool parse_args(int argc, char** argv, Options& options) {
     if (options.model.empty()) {
         throw std::invalid_argument("--model is required");
     }
+    if (options.chat && !options.prompt.empty()) {
+        throw std::invalid_argument("--prompt is not used with --chat: type messages instead");
+    }
+    if (!options.chat && !options.system_prompt.empty()) {
+        throw std::invalid_argument("--system needs --chat");
+    }
     return true;
 }
 
@@ -178,6 +199,66 @@ void print_ids(const char* label, const std::vector<int>& ids) {
         std::fprintf(stderr, " %d", id);
     }
     std::fprintf(stderr, "\n");
+}
+
+// The --chat REPL: one line from stdin per user message. The session keeps
+// the KV cache, so each turn forwards only its new tokens.
+void run_chat(kestrel::Transformer& transformer, const kestrel::Tokenizer& tokenizer,
+              const kestrel::ChatTemplate& chat_template, kestrel::Sampler& sampler,
+              const Options& options) {
+    using Reply = kestrel::ChatSession::Reply;
+    kestrel::ChatSession session(transformer, tokenizer, chat_template, sampler,
+                                 options.system_prompt);
+    const auto max_tokens = static_cast<std::size_t>(options.steps);
+    std::fprintf(stderr,
+                 "chat: %zu positions of context. /reset starts a new conversation, "
+                 "/exit or Ctrl-D quits.\n",
+                 session.context_size());
+    std::string line;
+    for (;;) {
+        std::printf("> ");
+        std::fflush(stdout);
+        if (!std::getline(std::cin, line)) {
+            std::printf("\n");
+            return;
+        }
+        if (line.empty()) {
+            continue;
+        }
+        if (line == "/exit" || line == "/quit") {
+            return;
+        }
+        if (line == "/reset") {
+            session.reset();
+            std::printf("(new conversation)\n");
+            continue;
+        }
+        try {
+            bool at_start = true;
+            const Reply reply = session.send(line, max_tokens, [&](std::string_view text) {
+                if (at_start) {  // the reply's first piece may carry the leading space
+                    const std::size_t begin = text.find_first_not_of(' ');
+                    text =
+                        begin == std::string_view::npos ? std::string_view{} : text.substr(begin);
+                    at_start = text.empty();
+                }
+                std::fwrite(text.data(), 1, text.size(), stdout);
+                std::fflush(stdout);
+            });
+            std::printf("\n");
+            std::fflush(stdout);  // before any note on stderr
+            if (reply.end == Reply::End::MaxTokens) {
+                std::fprintf(stderr, "[reply cut at --steps %zu tokens]\n", max_tokens);
+            } else if (reply.end == Reply::End::ContextFull) {
+                std::fprintf(stderr,
+                             "[context full: all %zu positions used; /reset starts a new "
+                             "conversation]\n",
+                             session.context_size());
+            }
+        } catch (const kestrel::ContextFullError& e) {
+            std::fprintf(stderr, "error: %s\n", e.what());
+        }
+    }
 }
 
 }  // namespace
@@ -249,6 +330,15 @@ int main(int argc, char** argv) {
         }
         kestrel::Sampler sampler(config.vocab_size, options.temperature, options.top_p,
                                  options.seed);
+
+        if (options.chat) {
+            if (!gguf_model) {
+                throw std::invalid_argument("--chat needs a GGUF model with a chat template");
+            }
+            run_chat(transformer, *tokenizer, kestrel::ChatTemplate::from_gguf(gguf_model->file()),
+                     sampler, options);
+            return 0;
+        }
 
         const std::vector<int> tokens = kestrel::generate(
             transformer, prompt_tokens, static_cast<std::size_t>(options.steps), sampler,
