@@ -88,6 +88,11 @@ class KVCache {
 // Grouped-query attention: n_heads must be a multiple of n_kv_heads, and
 // query head h uses kv head h / (n_heads / n_kv_heads). n_kv_heads must match
 // the cache. Heads are computed in parallel with OpenMP.
+//
+// Works on either cache type. An F16 cache's rows are converted to f32 as
+// they are read and then go through the same f32 arithmetic (softmax sum in
+// double), so the result equals that of an F32 cache holding the same
+// fp16-rounded keys and values, bit for bit.
 Tensor attention(const Tensor& q, const KVCache& cache, std::size_t layer, std::size_t pos,
                  std::size_t n_kv_heads);
 

@@ -306,14 +306,15 @@ struct AttentionCase {
     std::size_t pos;
 };
 
-void check_attention(const AttentionCase& c, unsigned seed) {
+void check_attention(const AttentionCase& c, unsigned seed,
+                     ops::KVType type = ops::KVType::F32) {
     SCOPED_TRACE("heads " + std::to_string(c.n_heads) + ", kv heads " +
                  std::to_string(c.n_kv_heads) + ", head_dim " + std::to_string(c.head_dim) +
-                 ", pos " + std::to_string(c.pos));
+                 ", pos " + std::to_string(c.pos) + ", " + ops::kv_type_name(type));
     ThreadCountGuard guard;
     const int max_threads = kestrel::get_num_threads();
 
-    KVCache cache(2, c.pos + 4, c.n_kv_heads, c.head_dim);
+    KVCache cache(2, c.pos + 4, c.n_kv_heads, c.head_dim, type);
     const std::size_t layer = 1;
     fill_cache(cache, layer, c.pos, seed);
     const Tensor q = random_tensor({c.n_heads, c.head_dim}, seed + 1000);
@@ -351,6 +352,118 @@ TEST(Attention, MatchesNaiveWhenThreaded) {
     // Large enough to pass the threading threshold:
     // 2 * 32 heads * 201 positions * 64 = 823,296 multiply-adds.
     check_attention({32, 8, 64, 200}, 300);
+}
+
+TEST(Attention, F16CacheMatchesNaive) {
+    // The naive reference reads the cache through read_keys / read_values,
+    // which convert fp16 to float, so this checks the F16 path on its own.
+    for (std::size_t pos : {0u, 1u, 7u}) {
+        check_attention({8, 2, 16, pos}, 500, ops::KVType::F16);
+    }
+    check_attention({32, 8, 64, 200}, 600, ops::KVType::F16);  // threaded
+}
+
+// Writes the same random keys and values for positions 0..pos into each cache.
+void fill_caches(std::vector<KVCache*> caches, std::size_t layer, std::size_t pos,
+                 unsigned seed, bool round_to_f16 = false) {
+    const Shape kv_shape{caches[0]->n_kv_heads(), caches[0]->head_dim()};
+    for (std::size_t t = 0; t <= pos; ++t) {
+        Tensor k = random_tensor(kv_shape, seed + 2 * t);
+        Tensor v = random_tensor(kv_shape, seed + 2 * t + 1);
+        if (round_to_f16) {
+            for (std::size_t i = 0; i < k.numel(); ++i) {
+                k.data()[i] = kestrel::fp16_to_fp32(kestrel::fp32_to_fp16(k.data()[i]));
+                v.data()[i] = kestrel::fp16_to_fp32(kestrel::fp32_to_fp16(v.data()[i]));
+            }
+        }
+        for (KVCache* cache : caches) {
+            cache->write(layer, t, k, v);
+        }
+    }
+}
+
+TEST(Attention, F16CacheEqualsF32CacheOfTheRoundedValues) {
+    // Attention converts each fp16 row to f32 and then does exactly the f32
+    // arithmetic, so given keys and values that are already fp16 values the
+    // two cache types must agree bit for bit, at any thread count.
+    ThreadCountGuard guard;
+    const int max_threads = kestrel::get_num_threads();
+    for (const AttentionCase& c : {AttentionCase{4, 4, 16, 0}, AttentionCase{8, 2, 16, 9},
+                                   AttentionCase{32, 4, 64, 200}}) {
+        SCOPED_TRACE("heads " + std::to_string(c.n_heads) + ", pos " + std::to_string(c.pos));
+        KVCache f32(1, c.pos + 1, c.n_kv_heads, c.head_dim);
+        KVCache f16(1, c.pos + 1, c.n_kv_heads, c.head_dim, ops::KVType::F16);
+        fill_caches({&f32, &f16}, 0, c.pos, 700, true);
+        const Tensor q = random_tensor({c.n_heads, c.head_dim}, 701);
+        for (int threads : {1, max_threads}) {
+            kestrel::set_num_threads(threads);
+            const Tensor expected = ops::attention(q, f32, 0, c.pos, c.n_kv_heads);
+            const Tensor actual = ops::attention(q, f16, 0, c.pos, c.n_kv_heads);
+            for (std::size_t i = 0; i < expected.numel(); ++i) {
+                ASSERT_EQ(actual.data()[i], expected.data()[i])
+                    << "element " << i << ", " << threads << " threads";
+            }
+        }
+    }
+}
+
+TEST(Attention, F16CacheIsWithinTheRoundingBoundOfF32Cache) {
+    // With unrounded keys and values, the F16 result differs from the F32 one
+    // only through fp16 rounding, which is bounded per element by
+    //   |x16 - x| <= u |x| + s,  u = 2^-11 (half unit roundoff), s = 2^-25
+    // (half the smallest subnormal step, covering tiny values). For head h:
+    //   score error  |ds_t| <= sum_d |q_d| (u |k_td| + s) / sqrt(D) =: e_t,
+    //                 E = max_t e_t;
+    //   softmax: every weight changes by a factor in [e^-2E, e^2E], so
+    //                 sum_t |dw_t| <= e^2E - 1;
+    //   output: o16 - o = sum_t dw_t v16_t + sum_t w_t (v16_t - v_t), so
+    //                 |do_d| <= (e^2E - 1) max_t |v16_td| + max_t (u |v_td| + s).
+    // Both runs also make ordinary f32 rounding errors, covered by kTol as in
+    // the f32-vs-naive tests. The bound is computed from the data per head.
+    const AttentionCase c{32, 4, 64, 300};
+    KVCache f32(1, c.pos + 1, c.n_kv_heads, c.head_dim);
+    KVCache f16(1, c.pos + 1, c.n_kv_heads, c.head_dim, ops::KVType::F16);
+    fill_caches({&f32, &f16}, 0, c.pos, 800);
+    // Spread q's scale so some heads have sharp softmaxes and some flat ones.
+    Tensor q = random_tensor({c.n_heads, c.head_dim}, 801);
+    for (std::size_t h = 0; h < c.n_heads; ++h) {
+        for (std::size_t d = 0; d < c.head_dim; ++d) {
+            q.at({h, d}) *= 0.5f + static_cast<float>(h);
+        }
+    }
+
+    const Tensor expected = ops::attention(q, f32, 0, c.pos, c.n_kv_heads);
+    const Tensor actual = ops::attention(q, f16, 0, c.pos, c.n_kv_heads);
+    const Tensor keys = f32.read_keys(0, c.pos);
+    const Tensor values = f32.read_values(0, c.pos);
+    const Tensor values16 = f16.read_values(0, c.pos);
+    const double u = 0x1.0p-11;
+    const double s = 0x1.0p-25;
+
+    double max_error = 0.0;
+    for (std::size_t h = 0; h < c.n_heads; ++h) {
+        const std::size_t g = h / (c.n_heads / c.n_kv_heads);
+        double big_e = 0.0;
+        double max_v16 = 0.0;
+        double max_v_err = 0.0;
+        for (std::size_t t = 0; t <= c.pos; ++t) {
+            double e_t = 0.0;
+            for (std::size_t d = 0; d < c.head_dim; ++d) {
+                e_t += std::fabs(q.at({h, d})) * (u * std::fabs(keys.at({t, g, d})) + s);
+                max_v16 = std::max(max_v16, static_cast<double>(std::fabs(values16.at({t, g, d}))));
+                max_v_err = std::max(max_v_err, u * std::fabs(values.at({t, g, d})) + s);
+            }
+            big_e = std::max(big_e, e_t / std::sqrt(static_cast<double>(c.head_dim)));
+        }
+        const double bound = std::expm1(2.0 * big_e) * max_v16 + max_v_err + kTol;
+        for (std::size_t d = 0; d < c.head_dim; ++d) {
+            const double error = std::fabs(actual.at({h, d}) - expected.at({h, d}));
+            max_error = std::max(max_error, error);
+            ASSERT_LE(error, bound) << "head " << h << " element " << d;
+        }
+    }
+    // fp16 rounding really happened (the caches are not secretly equal).
+    EXPECT_GT(max_error, 0.0);
 }
 
 TEST(Attention, AtPositionZeroReturnsTheOnlyValue) {

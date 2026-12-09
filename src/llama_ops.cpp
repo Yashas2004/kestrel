@@ -179,44 +179,32 @@ Tensor KVCache::read_values(std::size_t layer, std::size_t pos) const {
 
 // --- Attention -----------------------------------------------------------------
 
-void attention(const Tensor& q, const KVCache& cache, std::size_t layer, std::size_t pos,
-               std::size_t n_kv_heads, Tensor& out) {
-    if (n_kv_heads != cache.n_kv_heads()) {
-        throw std::invalid_argument("attention: n_kv_heads " + std::to_string(n_kv_heads) +
-                                    " does not match the cache's " +
-                                    std::to_string(cache.n_kv_heads()));
-    }
-    const std::size_t head_dim = cache.head_dim();
-    if (q.ndim() != 2 || q.shape()[1] != head_dim) {
-        throw std::invalid_argument("attention: q must be [n_heads, " + std::to_string(head_dim) +
-                                    "], got " + shape_to_string(q.shape()));
-    }
-    const std::size_t n_heads = q.shape()[0];
-    if (n_kv_heads == 0 || n_heads % n_kv_heads != 0) {
-        throw std::invalid_argument("attention: n_heads " + std::to_string(n_heads) +
-                                    " must be a multiple of n_kv_heads " +
-                                    std::to_string(n_kv_heads));
-    }
-    if (out.shape() != Tensor::Shape{n_heads, head_dim}) {
-        throw std::invalid_argument("attention: out must be " +
-                                    shape_to_string(Tensor::Shape{n_heads, head_dim}) + ", got " +
-                                    shape_to_string(out.shape()));
-    }
-    if (cache.type() != KVType::F32) {
-        throw std::invalid_argument("attention: only an f32 KV cache is supported");
-    }
-    cache.key_at(layer, pos);  // bounds check for layer and pos before going parallel
+namespace {
 
+// A key or value row as floats: an f32 row is used in place, an fp16 row is
+// converted into `scratch` (head_dim floats) first. Either way the attention
+// arithmetic below is the same, so an F16 cache gives exactly the result of
+// an F32 cache holding the fp16-rounded values.
+inline const float* row_f32(const float* row, float* /*scratch*/, std::size_t /*n*/) {
+    return row;
+}
+inline const float* row_f32(const std::uint16_t* row, float* scratch, std::size_t n) {
+    fp16_to_fp32_row(row, scratch, n);
+    return scratch;
+}
+
+// The attention loop for cache elements of type T (float or fp16 bits).
+// Arguments are already validated; keys / values point at position 0 of the
+// layer.
+template <typename T>
+void attention_heads(const Tensor& q, const T* keys, const T* values, std::size_t seq_len,
+                     std::size_t n_kv_heads, std::size_t head_dim, Tensor& out) {
+    const std::size_t n_heads = q.shape()[0];
     const std::size_t heads_per_kv = n_heads / n_kv_heads;
-    const std::size_t seq_len = pos + 1;
     const std::size_t token_size = n_kv_heads * head_dim;
     // Divide by sqrt(head_dim) rather than multiply by its reciprocal: the
     // two round differently in the last bit, and dividing matches llama2.c.
     const float sqrt_head_dim = std::sqrt(static_cast<float>(head_dim));
-    // Keys and values for one layer are contiguous across positions, so
-    // position t of kv head g starts at base + t * token_size + g * head_dim.
-    const float* keys = cache.key_at(layer, 0);
-    const float* values = cache.value_at(layer, 0);
 
     [[maybe_unused]] const bool use_threads =
         2 * n_heads * seq_len * head_dim >= kAttentionParallelMinWork;
@@ -230,18 +218,24 @@ void attention(const Tensor& q, const KVCache& cache, std::size_t layer, std::si
     for (std::size_t h = 0; h < n_heads; ++h) {
         const std::size_t kv_head = h / heads_per_kv;
         const float* q_h = q.data() + h * head_dim;
-        // Per-thread score buffer, reused across calls (it only grows), so
+        // Per-thread buffers, reused across calls (they only grow), so
         // steady-state decoding does not allocate. Inside the parallel loop
         // thread_local is each worker's own buffer, which is what we want.
+        // `row` holds one converted fp16 row (unused for an f32 cache).
         thread_local std::vector<float> scores;
+        thread_local std::vector<float> row;
         if (scores.size() < seq_len) {
             scores.resize(seq_len);
+        }
+        if (row.size() < head_dim) {
+            row.resize(head_dim);
         }
 
         // scores[t] = q_h . k_t / sqrt(head_dim), tracking the max for softmax.
         float max_score = -INFINITY;
         for (std::size_t t = 0; t < seq_len; ++t) {
-            const float* k_t = keys + t * token_size + kv_head * head_dim;
+            const float* k_t =
+                row_f32(keys + t * token_size + kv_head * head_dim, row.data(), head_dim);
             float dot = 0.0f;
             for (std::size_t d = 0; d < head_dim; ++d) {
                 dot += q_h[d] * k_t[d];
@@ -269,12 +263,54 @@ void attention(const Tensor& q, const KVCache& cache, std::size_t layer, std::si
             out_h[d] = 0.0f;
         }
         for (std::size_t t = 0; t < seq_len; ++t) {
-            const float* v_t = values + t * token_size + kv_head * head_dim;
+            const float* v_t =
+                row_f32(values + t * token_size + kv_head * head_dim, row.data(), head_dim);
             const float weight = scores[t];
             for (std::size_t d = 0; d < head_dim; ++d) {
                 out_h[d] += weight * v_t[d];
             }
         }
+    }
+}
+
+}  // namespace
+
+void attention(const Tensor& q, const KVCache& cache, std::size_t layer, std::size_t pos,
+               std::size_t n_kv_heads, Tensor& out) {
+    if (n_kv_heads != cache.n_kv_heads()) {
+        throw std::invalid_argument("attention: n_kv_heads " + std::to_string(n_kv_heads) +
+                                    " does not match the cache's " +
+                                    std::to_string(cache.n_kv_heads()));
+    }
+    const std::size_t head_dim = cache.head_dim();
+    if (q.ndim() != 2 || q.shape()[1] != head_dim) {
+        throw std::invalid_argument("attention: q must be [n_heads, " + std::to_string(head_dim) +
+                                    "], got " + shape_to_string(q.shape()));
+    }
+    const std::size_t n_heads = q.shape()[0];
+    if (n_kv_heads == 0 || n_heads % n_kv_heads != 0) {
+        throw std::invalid_argument("attention: n_heads " + std::to_string(n_heads) +
+                                    " must be a multiple of n_kv_heads " +
+                                    std::to_string(n_kv_heads));
+    }
+    if (out.shape() != Tensor::Shape{n_heads, head_dim}) {
+        throw std::invalid_argument("attention: out must be " +
+                                    shape_to_string(Tensor::Shape{n_heads, head_dim}) + ", got " +
+                                    shape_to_string(out.shape()));
+    }
+
+    // Keys and values for one layer are contiguous across positions, so
+    // position t of kv head g starts at base + t * token_size + g * head_dim.
+    // Fetching position `pos` first bounds-checks layer and pos before going
+    // parallel.
+    if (cache.type() == KVType::F16) {
+        cache.key_at_f16(layer, pos);
+        attention_heads(q, cache.key_at_f16(layer, 0), cache.value_at_f16(layer, 0), pos + 1,
+                        n_kv_heads, head_dim, out);
+    } else {
+        cache.key_at(layer, pos);
+        attention_heads(q, cache.key_at(layer, 0), cache.value_at(layer, 0), pos + 1, n_kv_heads,
+                        head_dim, out);
     }
 }
 
