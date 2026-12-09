@@ -61,6 +61,42 @@ inline std::vector<GoldenCase> load_golden(
     return cases;
 }
 
+// A sampled-generation case (tests/data/stories15M_sampled_golden.txt).
+struct SampledCase {
+    std::string prompt;
+    float temperature = 0.0f;
+    float top_p = 0.0f;
+    unsigned long long seed = 0;
+    std::size_t steps = 0;
+    std::vector<int> prompt_tokens;
+    std::vector<int> tokens;  // token at each position, starting with BOS
+};
+
+inline std::vector<SampledCase> load_sampled_golden(const std::string& relative_path) {
+    const std::string path = source_path(relative_path);
+    std::ifstream in(path);
+    if (!in) {
+        throw std::runtime_error("cannot open " + path);
+    }
+    std::vector<SampledCase> cases;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line == "prompt" || line.rfind("prompt ", 0) == 0) {
+            cases.push_back(SampledCase{});
+            cases.back().prompt = line.size() > 7 ? line.substr(7) : "";
+        } else if (line.rfind("settings ", 0) == 0) {
+            std::istringstream fields(line.substr(9));
+            SampledCase& c = cases.back();
+            fields >> c.temperature >> c.top_p >> c.seed >> c.steps;
+        } else if (line.rfind("prompt_tokens ", 0) == 0) {
+            cases.back().prompt_tokens = parse_ids(line.substr(14));
+        } else if (line.rfind("tokens ", 0) == 0) {
+            cases.back().tokens = parse_ids(line.substr(7));
+        }
+    }
+    return cases;
+}
+
 struct TokenizationCase {
     std::string text;
     std::vector<int> ids;

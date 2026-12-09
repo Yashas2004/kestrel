@@ -6,14 +6,17 @@
 //   kestrel_cli --model models/tinyllama-1.1b-chat-v1.0.Q8_0.gguf
 //               --prompt "Once upon a time" --steps 68
 //
-// Generates greedily, streaming text to stdout as each token is chosen. At
+// Generates greedily, or samples with --temp/--top-p/--seed exactly as run.c
+// does, streaming text to stdout as each token is chosen. At
 // the end it prints to stderr the achieved tokens/second timed from the
 // first token on (like llama2.c's run.c), and decode-only speed: the
 // forward() calls after the prompt, like llama.cpp's "eval time".
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <exception>
 #include <fstream>
 #include <memory>
@@ -24,6 +27,7 @@
 #include "kestrel/gguf.hpp"
 #include "kestrel/gguf_model.hpp"
 #include "kestrel/model.hpp"
+#include "kestrel/sampler.hpp"
 #include "kestrel/threading.hpp"
 #include "kestrel/tokenizer.hpp"
 #include "kestrel/transformer.hpp"
@@ -50,6 +54,10 @@ void print_usage(std::FILE* out) {
                  "  --threads N       threads for matvec and attention (default: all)\n"
                  "  --kv-type T       KV cache element type: f32 (default) or f16 (half\n"
                  "                    the memory; llama.cpp's default)\n"
+                 "  --temp T          sampling temperature (default 0: greedy argmax)\n"
+                 "  --top-p P         nucleus sampling threshold in [0, 1] (default 0.9;\n"
+                 "                    0 or 1 samples from the whole distribution)\n"
+                 "  --seed N          RNG seed for sampling (default 0: the current time)\n"
                  "  --debug-logits    print token ids, and the top-2 logits at every\n"
                  "                    generated step, to stderr\n"
                  "  --version         print the version and exit\n",
@@ -64,6 +72,9 @@ struct Options {
     long steps = 256;
     long ctx = 0;      // 0: default
     long threads = 0;  // 0: leave the default
+    float temperature = 0.0f;
+    float top_p = 0.9f;
+    unsigned long long seed = 0;  // 0: the current time, as run.c
     bool debug_logits = false;
     kestrel::ops::KVType kv_type = kestrel::ops::KVType::F32;
 };
@@ -74,6 +85,15 @@ long parse_count(const char* flag, const char* text) {
     if (end == text || *end != '\0' || value < 0) {
         throw std::invalid_argument(std::string(flag) + " needs a non-negative integer, got '" +
                                     text + "'");
+    }
+    return value;
+}
+
+float parse_float(const char* flag, const char* text) {
+    char* end = nullptr;
+    const float value = std::strtof(text, &end);
+    if (end == text || *end != '\0' || !std::isfinite(value)) {
+        throw std::invalid_argument(std::string(flag) + " needs a number, got '" + text + "'");
     }
     return value;
 }
@@ -124,6 +144,18 @@ bool parse_args(int argc, char** argv, Options& options) {
                 throw std::invalid_argument("--kv-type must be f32 or f16, got '" +
                                             std::string(type) + "'");
             }
+        } else if (arg == "--temp") {
+            options.temperature = parse_float("--temp", value);
+            if (options.temperature < 0.0f) {
+                throw std::invalid_argument("--temp must be >= 0");
+            }
+        } else if (arg == "--top-p") {
+            options.top_p = parse_float("--top-p", value);
+            if (options.top_p < 0.0f || options.top_p > 1.0f) {
+                throw std::invalid_argument("--top-p must be in [0, 1]");
+            }
+        } else if (arg == "--seed") {
+            options.seed = static_cast<unsigned long long>(parse_count("--seed", value));
         } else {
             throw std::invalid_argument("unknown option " + std::string(arg));
         }
@@ -215,8 +247,14 @@ int main(int argc, char** argv) {
         std::size_t position = 0;  // of the token just chosen, minus one
         std::vector<int> generated;
 
-        const std::vector<int> tokens = kestrel::generate_greedy(
-            transformer, prompt_tokens, static_cast<std::size_t>(options.steps),
+        if (options.seed == 0) {
+            options.seed = static_cast<unsigned int>(std::time(nullptr));  // as run.c
+        }
+        kestrel::Sampler sampler(config.vocab_size, options.temperature, options.top_p,
+                                 options.seed);
+
+        const std::vector<int> tokens = kestrel::generate(
+            transformer, prompt_tokens, static_cast<std::size_t>(options.steps), sampler,
             [&](int prev, int next) {
                 const std::string_view piece = tokenizer->decode(prev, next);
                 if (kestrel::Tokenizer::is_printable(piece)) {

@@ -113,6 +113,28 @@ TEST_F(Stories15MTest, F16KVCacheKeepsLlama2cGreedyTokens) {
     }
 }
 
+// Sampled generation (temperature, top-p, seeded RNG) must reproduce run.c's
+// tokens for the same seed: one case runs until run.c's BOS stop, two run
+// the full 256 steps (one with top-p, one sampling from the whole
+// distribution). Like the greedy check, this relies on kestrel's last-bit
+// arithmetic differences never moving a coin across a CDF boundary; the
+// golden file's header explains why whole-distribution sampling sometimes
+// does.
+TEST_F(Stories15MTest, SampledGenerationMatchesLlama2c) {
+    const Model model(kt::kModelPath);
+    const Tokenizer tokenizer(kt::kTokenizerPath, model.config().vocab_size);
+    const auto cases = kt::load_sampled_golden("tests/data/stories15M_sampled_golden.txt");
+    ASSERT_EQ(cases.size(), 3u);
+    for (const auto& c : cases) {
+        SCOPED_TRACE("prompt '" + c.prompt + "'");
+        const std::vector<int> prompt_tokens = tokenizer.encode(c.prompt, true, false);
+        ASSERT_EQ(prompt_tokens, c.prompt_tokens);
+        Transformer transformer(model);
+        kestrel::Sampler sampler(model.config().vocab_size, c.temperature, c.top_p, c.seed);
+        EXPECT_EQ(kestrel::generate(transformer, prompt_tokens, c.steps, sampler), c.tokens);
+    }
+}
+
 TEST_F(Stories15MTest, CallbackSeesEveryGeneratedToken) {
     const Model model(kt::kModelPath);
     Transformer transformer(model);
