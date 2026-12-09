@@ -190,6 +190,11 @@ namespace {
 // and converted once for 4 rows. 4 beat 2 on 1-thread decode.
 constexpr std::size_t kRowsPerPass = 4;
 
+// Software prefetch distance, in blocks, along each row's weights. With 4
+// row streams per thread the hardware prefetcher alone falls behind; 8
+// blocks (272 bytes) ahead measured best of 4, 8 and 16.
+constexpr std::size_t kPrefetchBlocks = 8;
+
 // y[r] = dot_q8_0(W + r * blocks_per_row, x, blocks_per_row) for r < R, with
 // each x block loaded once for all R rows. Every row keeps its own
 // accumulator and does exactly dot_q8_0's per-block arithmetic in the same
@@ -207,6 +212,12 @@ void dot_q8_0_rows(const BlockQ8_0* W, std::size_t blocks_per_row, const BlockQ8
         const __m256i qx = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x[b].qs));
         for (std::size_t r = 0; r < R; ++r) {
             const BlockQ8_0& w = W[r * blocks_per_row + b];
+            // The address may lie past the end of W, where a prefetch is
+            // harmless (it never faults); it is computed as an integer because
+            // forming such a pointer would be undefined behaviour.
+            const std::uintptr_t ahead =
+                reinterpret_cast<std::uintptr_t>(&w) + kPrefetchBlocks * sizeof(BlockQ8_0);
+            _mm_prefetch(reinterpret_cast<const char*>(ahead), _MM_HINT_T0);
             // Same operands as dot_q8_0(w_row, x): w is its first argument,
             // so w gives the sign and its scale comes first in the product.
             const __m256 d = _mm256_set1_ps(fp16_to_fp32(w.d) * dx);
