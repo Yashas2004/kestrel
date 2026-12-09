@@ -2,6 +2,6 @@
 #   cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DKESTREL_SANITIZE=OFF
 #   cmake --build build-release
 #   ./build-release/bench/kestrel_bench
-add_executable(kestrel_bench matmul_bench.cpp)
+add_executable(kestrel_bench ops_bench.cpp)
 target_link_libraries(kestrel_bench PRIVATE kestrel kestrel_warnings kestrel_sanitizers
     benchmark::benchmark_main)
