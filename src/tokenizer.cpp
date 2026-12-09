@@ -1,10 +1,13 @@
 #include "kestrel/tokenizer.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <cstdint>
 #include <fstream>
 #include <stdexcept>
 #include <string>
+
+#include "kestrel/gguf.hpp"
 
 namespace kestrel {
 
@@ -71,6 +74,82 @@ Tokenizer::Tokenizer(const std::string& path, std::size_t vocab_size) {
 
     for (std::size_t b = 0; b < 256; ++b) {
         byte_values_[b] = static_cast<char>(b);
+        // run.c: byte b is token b + 3 (ids 0-2 are <unk>, <s>, </s>).
+        byte_ids_[b] = static_cast<int>(b) + 3;
+    }
+}
+
+Tokenizer::Tokenizer(const GgufFile& file) {
+    const std::string model = file.get("tokenizer.ggml.model").as_string();
+    if (model != "llama") {
+        throw std::runtime_error("GGUF tokenizer: model is '" + model +
+                                 "', only 'llama' (SentencePiece BPE) is supported");
+    }
+    const std::vector<GgufValue>& tokens = file.get("tokenizer.ggml.tokens").as_array();
+    const std::vector<GgufValue>* scores = nullptr;
+    if (file.has("tokenizer.ggml.scores")) {
+        scores = &file.get("tokenizer.ggml.scores").as_array();
+        if (scores->size() != tokens.size()) {
+            throw std::runtime_error("GGUF tokenizer: " + std::to_string(scores->size()) +
+                                     " scores for " + std::to_string(tokens.size()) + " tokens");
+        }
+    }
+
+    pieces_.reserve(tokens.size());
+    scores_.reserve(tokens.size());
+    ids_.reserve(tokens.size());
+    const std::string visible_space = "\xE2\x96\x81";  // U+2581 in UTF-8
+    for (std::size_t id = 0; id < tokens.size(); ++id) {
+        const std::string& stored = tokens[id].as_string();
+        std::string text;
+        std::size_t start = 0;
+        while (true) {
+            const std::size_t found = stored.find(visible_space, start);
+            if (found == std::string::npos) {
+                text.append(stored, start, std::string::npos);
+                break;
+            }
+            text.append(stored, start, found - start);
+            text.push_back(' ');
+            start = found + visible_space.size();
+        }
+        // A piece with a real space would collide with the converted ones.
+        if (stored.find(' ') != std::string::npos) {
+            throw std::runtime_error("GGUF tokenizer: token " + std::to_string(id) +
+                                     " contains a raw space");
+        }
+        max_token_length_ = std::max(max_token_length_, text.size());
+        ids_.emplace(text, static_cast<int>(id));
+        pieces_.push_back(std::move(text));
+        scores_.push_back(scores == nullptr ? 0.0f : static_cast<float>((*scores)[id].as_float()));
+    }
+
+    const auto token_id = [&](const char* key, int fallback) {
+        if (!file.has(key)) {
+            return fallback;
+        }
+        const std::uint64_t id = file.get(key).as_uint();
+        if (id >= pieces_.size()) {
+            throw std::runtime_error(std::string("GGUF tokenizer: ") + key + " " +
+                                     std::to_string(id) + " out of range");
+        }
+        return static_cast<int>(id);
+    };
+    bos_id_ = token_id("tokenizer.ggml.bos_token_id", kBos);
+    eos_id_ = token_id("tokenizer.ggml.eos_token_id", kEos);
+    if (file.has("tokenizer.ggml.add_space_prefix")) {
+        add_space_prefix_ = file.get("tokenizer.ggml.add_space_prefix").as_bool();
+    }
+
+    for (std::size_t b = 0; b < 256; ++b) {
+        byte_values_[b] = static_cast<char>(b);
+        const char hex[] = "0123456789ABCDEF";
+        const std::string name = std::string("<0x") + hex[b / 16] + hex[b % 16] + ">";
+        const int id = lookup(name);
+        if (id == -1) {
+            throw std::runtime_error("GGUF tokenizer: no byte token " + name);
+        }
+        byte_ids_[b] = id;
     }
 }
 
@@ -95,11 +174,11 @@ std::vector<int> Tokenizer::encode(std::string_view text, bool bos, bool eos) co
 
     std::vector<int> tokens;
     if (bos) {
-        tokens.push_back(kBos);
+        tokens.push_back(bos_id_);
     }
 
     // SentencePiece's add_dummy_prefix: a leading " " token for non-empty text.
-    if (!text.empty()) {
+    if (!text.empty() && add_space_prefix_) {
         const int space = lookup(" ");
         if (space == -1) {
             throw std::runtime_error("Tokenizer::encode: vocabulary has no \" \" piece");
@@ -110,7 +189,7 @@ std::vector<int> Tokenizer::encode(std::string_view text, bool bos, bool eos) co
     // One token per UTF-8 code point: collect a leading byte and up to three
     // continuation bytes (4 bytes at most, as in run.c), then look the whole
     // code point up. If it is not in the vocabulary, fall back to one token
-    // per byte: byte b is token b + 3 (ids 0-2 are <unk>, <s>, </s>).
+    // per byte (byte_ids_).
     std::string code_point;
     for (std::size_t i = 0; i < text.size(); ++i) {
         const auto c = static_cast<unsigned char>(text[i]);
@@ -130,7 +209,7 @@ std::vector<int> Tokenizer::encode(std::string_view text, bool bos, bool eos) co
             tokens.push_back(id);
         } else {
             for (char byte : code_point) {
-                tokens.push_back(static_cast<unsigned char>(byte) + 3);
+                tokens.push_back(byte_ids_[static_cast<unsigned char>(byte)]);
             }
         }
         code_point.clear();
@@ -161,7 +240,7 @@ std::vector<int> Tokenizer::encode(std::string_view text, bool bos, bool eos) co
     }
 
     if (eos) {
-        tokens.push_back(kEos);
+        tokens.push_back(eos_id_);
     }
     return tokens;
 }
@@ -169,7 +248,7 @@ std::vector<int> Tokenizer::encode(std::string_view text, bool bos, bool eos) co
 std::string_view Tokenizer::decode(int prev_token, int token) const {
     std::string_view text = piece(token);
     // After BOS, SentencePiece drops the leading space of the first piece.
-    if (prev_token == kBos && !text.empty() && text[0] == ' ') {
+    if (prev_token == bos_id_ && !text.empty() && text[0] == ' ') {
         text.remove_prefix(1);
     }
     // Byte tokens look like "<0x0A>": return the raw byte instead.

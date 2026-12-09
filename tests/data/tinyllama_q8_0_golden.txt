@@ -1,0 +1,26 @@
+# Golden token IDs from llama.cpp (commit 279ba5e, CPU, Release, GGML_NATIVE=ON)
+# for models/tinyllama-1.1b-chat-v1.0.Q8_0.gguf, greedy, -n 64.
+#
+# The generated tokens come from a scratch copy of examples/simple/simple.cpp
+# (not part of this repository) that prints the top-2 logits of every step
+# and was run with an F32 KV cache and flash attention disabled
+# (type_k = type_v = GGML_TYPE_F32, flash_attn_type = DISABLED). Its text is
+# otherwise identical to the stock llama-simple's up to generated step 31.
+#
+# Stock llama-simple (F16 KV cache, flash attention on) diverges at generated
+# step 31 (0-based), a near-tie between " girl" (7826) and " person" (2022):
+#   llama.cpp, F16 KV:  girl 17.248829, person 17.233212  (margin 0.0156)
+#   llama.cpp, F32 KV:  person 17.326443, girl 17.232374  (margin 0.0941)
+#   kestrel (F32 KV):   person 17.325912, girl 17.284145  (margin 0.0418)
+# kestrel matches the F32-KV run on all 64 tokens.
+#
+# prompt_tokens are from llama-tokenize (BOS added, special tokens parsed;
+# this prompt has none). Format as in stories15M_golden.txt:
+#   prompt <text>
+#   prompt_tokens <ids...>
+#   tokens <ids...>     the token at every position: prompt_tokens, then
+#                       the 64 generated tokens
+
+prompt Once upon a time
+prompt_tokens 1 9038 2501 263 931
+tokens 1 9038 2501 263 931 29892 727 471 263 4123 6114 4257 365 2354 29889 2296 10600 297 263 2319 5720 29892 22047 491 4235 322 363 9197 29889 365 2354 471 263 2924 322 9914 2022 29892 2337 3063 363 5837 304 1371 4045 29889 3118 2462 29892 1183 1539 263 4123 767 4257 5457 29889 5457 471 263 1361 5372 322 1373 4056 767 29892 411 263

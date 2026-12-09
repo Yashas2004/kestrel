@@ -1,0 +1,24 @@
+CPU: 13th Gen Intel(R) Core(TM) i5-13450HX (6 P-cores w/ HT + 4 E-cores = 16 threads; WSL2 reports 8x2)
+Build: Release (-O3 -DNDEBUG -march=native), OpenMP, KESTREL_SANITIZE=OFF, c++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+Model: models/tinyllama-1.1b-chat-v1.0.Q8_0.gguf (all matrices Q8_0; 1099.4 MB of weights read per decode step)
+Reference: llama.cpp 279ba5e, CPU, Release, GGML_NATIVE=ON (defaults: F16 KV cache, flash attention auto -> on)
+Prompt "Once upon a time" (5 tokens with BOS), 64 generated tokens, greedy. Decode only: the 63 single-token
+steps after the first generated token (llama.cpp's "eval time ... / 63 runs").
+Commands:
+  ./build-release/kestrel_cli --model M --prompt "Once upon a time" --steps 68 --threads T   (stderr "decode:" line)
+  llama-simple -m M -n 64 "Once upon a time", with n_threads = T (a scratch copy only adds the thread setting)
+Read-only STREAM ceiling from docs/bench/05: 58.5 GB/s (6 threads), 24.2 GB/s (1 thread).
+
+Three runs each, median:
+  threads  kestrel tok/s  kestrel GB/s       llama.cpp tok/s  llama.cpp GB/s     kestrel / llama.cpp
+  1        13.31          14.6 (60% of 1T)   15.03            16.5 (68% of 1T)   0.89
+  6        41.45          45.6 (78%)         48.13            52.9 (90%)         0.86
+(GB/s = 1099.4 MB x tok/s; percentages of the read ceiling for that thread count.)
+Runs: kestrel 1T 13.25 13.31 13.63; 6T 41.45 41.51 40.80. llama.cpp 1T 14.89 15.03 15.16; 6T 48.13 48.78 47.76.
+llama-bench -p 0 -n 64 -r 3 agrees at 6 threads (tg64 48.49 +- 0.10); its 1-thread result was noisy (12.66 +- 3.35).
+
+Reading:
+- 6 threads: decode streams at 45.6 GB/s, the same rate as the isolated Q8_0 matvec benchmark
+  (docs/bench/08: 45.3 GB/s), so the rest of the step (attention, norms, quantizing activations)
+  costs little; the gap to llama.cpp is in the matvec itself. llama.cpp gets 90% of the ceiling.
+- 1 thread: the Q8_0 dot kernel is compute-bound (docs/bench/08), same arithmetic as ggml's.

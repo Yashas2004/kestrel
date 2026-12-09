@@ -1,6 +1,6 @@
 #pragma once
 
-// Reads tests/data/stories15M_golden.txt (format described in its header).
+// Reads the golden files in tests/data/ (formats described in their headers).
 
 #include <filesystem>
 #include <fstream>
@@ -22,6 +22,8 @@ inline bool model_files_present() {
     return std::filesystem::exists(kModelPath) && std::filesystem::exists(kTokenizerPath);
 }
 
+inline const std::string kTinyLlamaPath = source_path("models/tinyllama-1.1b-chat-v1.0.Q8_0.gguf");
+
 struct GoldenCase {
     std::string prompt;
     std::vector<int> prompt_tokens;
@@ -38,8 +40,9 @@ inline std::vector<int> parse_ids(const std::string& text) {
     return ids;
 }
 
-inline std::vector<GoldenCase> load_golden() {
-    const std::string path = source_path("tests/data/stories15M_golden.txt");
+inline std::vector<GoldenCase> load_golden(
+    const std::string& relative_path = "tests/data/stories15M_golden.txt") {
+    const std::string path = source_path(relative_path);
     std::ifstream in(path);
     if (!in) {
         throw std::runtime_error("cannot open " + path);
@@ -53,6 +56,43 @@ inline std::vector<GoldenCase> load_golden() {
             cases.back().prompt_tokens = parse_ids(line.substr(14));
         } else if (line.rfind("tokens ", 0) == 0) {
             cases.back().tokens = parse_ids(line.substr(7));
+        }
+    }
+    return cases;
+}
+
+struct TokenizationCase {
+    std::string text;
+    std::vector<int> ids;
+};
+
+// Backslash escapes: \n is a newline, \\ is a backslash.
+inline std::string unescape(const std::string& text) {
+    std::string out;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '\\' && i + 1 < text.size()) {
+            ++i;
+            out.push_back(text[i] == 'n' ? '\n' : text[i]);
+        } else {
+            out.push_back(text[i]);
+        }
+    }
+    return out;
+}
+
+inline std::vector<TokenizationCase> load_tokenizations(const std::string& relative_path) {
+    const std::string path = source_path(relative_path);
+    std::ifstream in(path);
+    if (!in) {
+        throw std::runtime_error("cannot open " + path);
+    }
+    std::vector<TokenizationCase> cases;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.rfind("text ", 0) == 0) {
+            cases.push_back(TokenizationCase{unescape(line.substr(5)), {}});
+        } else if (line.rfind("ids ", 0) == 0) {
+            cases.back().ids = parse_ids(line.substr(4));
         }
     }
     return cases;

@@ -1,39 +1,58 @@
-// kestrel command-line runner for llama2.c checkpoints.
+// kestrel command-line runner for Llama models: llama2.c checkpoints and
+// GGUF files (F32 / Q8_0 weights).
 //
 //   kestrel_cli --model models/stories15M.bin --tokenizer models/tokenizer.bin
 //               --prompt "Once upon a time" --steps 256 [--threads N]
+//   kestrel_cli --model models/tinyllama-1.1b-chat-v1.0.Q8_0.gguf
+//               --prompt "Once upon a time" --steps 68
 //
-// Generates greedily, streaming text to stdout as each token is chosen, and
-// prints the achieved tokens/second to stderr at the end (timed from the
-// first token on, like llama2.c's run.c).
+// Generates greedily, streaming text to stdout as each token is chosen. At
+// the end it prints to stderr the achieved tokens/second timed from the
+// first token on (like llama2.c's run.c), and decode-only speed: the
+// forward() calls after the prompt, like llama.cpp's "eval time".
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <fstream>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "kestrel/gguf.hpp"
+#include "kestrel/gguf_model.hpp"
 #include "kestrel/model.hpp"
 #include "kestrel/threading.hpp"
 #include "kestrel/tokenizer.hpp"
 #include "kestrel/transformer.hpp"
 #include "kestrel/version.hpp"
+#include "kestrel/weights.hpp"
 
 namespace {
+
+constexpr long kDefaultCtx = 2048;
 
 void print_usage(std::FILE* out) {
     std::fprintf(out,
                  "kestrel %.*s\n"
-                 "usage: kestrel_cli --model PATH --tokenizer PATH [options]\n"
-                 "  --model PATH      llama2.c checkpoint (e.g. models/stories15M.bin)\n"
-                 "  --tokenizer PATH  llama2.c tokenizer.bin\n"
+                 "usage: kestrel_cli --model PATH [--tokenizer PATH] [options]\n"
+                 "  --model PATH      llama2.c checkpoint (e.g. models/stories15M.bin) or a\n"
+                 "                    GGUF file (llama architecture, F32/Q8_0 weights)\n"
+                 "  --tokenizer PATH  llama2.c tokenizer.bin (llama2.c models only; GGUF\n"
+                 "                    files carry their own tokenizer)\n"
                  "  --prompt TEXT     prompt to continue (default: empty)\n"
                  "  --steps N         positions to run, prompt included (default 256;\n"
-                 "                    0 or more than the model's seq_len means seq_len)\n"
-                 "  --threads N       threads for matmul and attention (default: all)\n"
+                 "                    0 or more than the context size means the context size)\n"
+                 "  --ctx N           KV cache size in positions (default: %ld, or the\n"
+                 "                    model's training context if smaller)\n"
+                 "  --threads N       threads for matvec and attention (default: all)\n"
+                 "  --debug-logits    print token ids, and the top-2 logits at every\n"
+                 "                    generated step, to stderr\n"
                  "  --version         print the version and exit\n",
-                 static_cast<int>(kestrel::version().size()), kestrel::version().data());
+                 static_cast<int>(kestrel::version().size()), kestrel::version().data(),
+                 kDefaultCtx);
 }
 
 struct Options {
@@ -41,7 +60,9 @@ struct Options {
     std::string tokenizer;
     std::string prompt;
     long steps = 256;
+    long ctx = 0;      // 0: default
     long threads = 0;  // 0: leave the default
+    bool debug_logits = false;
 };
 
 long parse_count(const char* flag, const char* text) {
@@ -67,6 +88,10 @@ bool parse_args(int argc, char** argv, Options& options) {
                         kestrel::version().data());
             return false;
         }
+        if (arg == "--debug-logits") {
+            options.debug_logits = true;
+            continue;
+        }
         if (i + 1 >= argc) {
             throw std::invalid_argument("missing value for " + std::string(arg));
         }
@@ -79,16 +104,35 @@ bool parse_args(int argc, char** argv, Options& options) {
             options.prompt = value;
         } else if (arg == "--steps") {
             options.steps = parse_count("--steps", value);
+        } else if (arg == "--ctx") {
+            options.ctx = parse_count("--ctx", value);
+            if (options.ctx == 0) {
+                throw std::invalid_argument("--ctx must be positive");
+            }
         } else if (arg == "--threads") {
             options.threads = parse_count("--threads", value);
         } else {
             throw std::invalid_argument("unknown option " + std::string(arg));
         }
     }
-    if (options.model.empty() || options.tokenizer.empty()) {
-        throw std::invalid_argument("--model and --tokenizer are required");
+    if (options.model.empty()) {
+        throw std::invalid_argument("--model is required");
     }
     return true;
+}
+
+bool is_gguf(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    char magic[4] = {};
+    return in.read(magic, 4) && std::string_view(magic, 4) == "GGUF";
+}
+
+void print_ids(const char* label, const std::vector<int>& ids) {
+    std::fprintf(stderr, "%s (%zu):", label, ids.size());
+    for (int id : ids) {
+        std::fprintf(stderr, " %d", id);
+    }
+    std::fprintf(stderr, "\n");
 }
 
 }  // namespace
@@ -109,36 +153,112 @@ int main(int argc, char** argv) {
         if (options.threads > 0) {
             kestrel::set_num_threads(static_cast<int>(options.threads));
         }
-        const kestrel::Model model(options.model);
-        const kestrel::Tokenizer tokenizer(options.tokenizer, model.config().vocab_size);
-        kestrel::Transformer transformer(model);
+
+        // Whichever model is loaded must outlive the Transformer.
+        std::unique_ptr<kestrel::Model> llama2c_model;
+        std::unique_ptr<kestrel::GgufModel> gguf_model;
+        std::unique_ptr<kestrel::Tokenizer> tokenizer;
+        kestrel::ModelConfig config;
+        kestrel::LlamaWeights weights;
+        std::vector<int> stop_tokens;
+        if (is_gguf(options.model)) {
+            gguf_model = std::make_unique<kestrel::GgufModel>(options.model);
+            tokenizer = std::make_unique<kestrel::Tokenizer>(gguf_model->file());
+            config = gguf_model->config();
+            weights = gguf_model->weights();
+            stop_tokens = {tokenizer->eos_id()};  // llama.cpp stops at end of generation
+        } else {
+            if (options.tokenizer.empty()) {
+                throw std::invalid_argument("--tokenizer is required for llama2.c models");
+            }
+            llama2c_model = std::make_unique<kestrel::Model>(options.model);
+            tokenizer = std::make_unique<kestrel::Tokenizer>(options.tokenizer,
+                                                             llama2c_model->config().vocab_size);
+            config = llama2c_model->config();
+            weights = llama2c_model->weights();
+            stop_tokens = {tokenizer->bos_id()};  // run.c stops at BOS
+        }
+
+        std::size_t ctx = options.ctx > 0 ? static_cast<std::size_t>(options.ctx)
+                                          : std::min<std::size_t>(kDefaultCtx, config.seq_len);
+        if (ctx > config.seq_len) {
+            std::fprintf(stderr, "warning: --ctx %zu is past the model's training context %zu\n",
+                         ctx, config.seq_len);
+        }
+        const std::size_t bytes_per_token = kestrel::bytes_per_token(weights);
+        kestrel::Transformer transformer(config, std::move(weights), ctx);
+
+        const std::vector<int> prompt_tokens = tokenizer->encode(options.prompt, true, false);
+        if (options.debug_logits) {
+            print_ids("prompt tokens", prompt_tokens);
+        }
 
         using Clock = std::chrono::steady_clock;
-        Clock::time_point start{};
-        bool timing = false;
+        Clock::time_point first_token_time{};
+        Clock::time_point decode_start{};
+        std::size_t position = 0;  // of the token just chosen, minus one
+        std::vector<int> generated;
 
-        const std::vector<int> prompt_tokens = tokenizer.encode(options.prompt, true, false);
         const std::vector<int> tokens = kestrel::generate_greedy(
             transformer, prompt_tokens, static_cast<std::size_t>(options.steps),
             [&](int prev, int next) {
-                const std::string_view piece = tokenizer.decode(prev, next);
+                const std::string_view piece = tokenizer->decode(prev, next);
                 if (kestrel::Tokenizer::is_printable(piece)) {
                     std::fwrite(piece.data(), 1, piece.size(), stdout);
                     std::fflush(stdout);
                 }
-                // Start timing after the first token, which can be slower.
-                if (!timing) {
-                    start = Clock::now();
-                    timing = true;
+                const Clock::time_point now = Clock::now();
+                if (position == 0) {
+                    first_token_time = now;
                 }
+                // The forward() at the last prompt position produces the
+                // first generated token: decode timing starts after it.
+                const bool is_generated = position + 1 >= prompt_tokens.size();
+                if (is_generated) {
+                    if (generated.empty()) {
+                        decode_start = now;
+                    }
+                    generated.push_back(next);
+                    if (options.debug_logits) {
+                        const kestrel::TopTwo top =
+                            kestrel::top_two(transformer.logits(), transformer.config().vocab_size);
+                        std::fprintf(stderr,
+                                     "\n[step %zu] next %d (%.6f) runner-up %d (%.6f) "
+                                     "margin %.6f\n",
+                                     generated.size() - 1, top.first, top.first_logit, top.second,
+                                     top.second_logit, top.first_logit - top.second_logit);
+                    }
+                }
+                ++position;
             });
+        const Clock::time_point end = Clock::now();
         std::printf("\n");
 
+        if (options.debug_logits) {
+            print_ids("generated tokens", generated);
+            if (tokens.size() > prompt_tokens.size() &&
+                std::find(stop_tokens.begin(), stop_tokens.end(), tokens.back()) !=
+                    stop_tokens.end()) {
+                std::fprintf(stderr, "stopped at token %d\n", tokens.back());
+            }
+        }
+
         const std::size_t forward_calls = tokens.size() - 1;
-        if (timing && forward_calls > 1) {
-            const double seconds = std::chrono::duration<double>(Clock::now() - start).count();
+        if (forward_calls > 1) {
+            const double seconds = std::chrono::duration<double>(end - first_token_time).count();
             std::fprintf(stderr, "achieved tok/s: %f\n",
                          static_cast<double>(forward_calls - 1) / seconds);
+        }
+        if (generated.size() > 1) {
+            const double seconds = std::chrono::duration<double>(end - decode_start).count();
+            const auto decoded = static_cast<double>(generated.size() - 1);
+            const double tok_per_s = decoded / seconds;
+            std::fprintf(stderr,
+                         "decode: %zu tokens in %.3f s = %.2f tok/s, %.1f GB/s of weights "
+                         "(%.1f MB per token)\n",
+                         generated.size() - 1, seconds, tok_per_s,
+                         tok_per_s * static_cast<double>(bytes_per_token) / 1e9,
+                         static_cast<double>(bytes_per_token) / 1e6);
         }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: %s\n", e.what());

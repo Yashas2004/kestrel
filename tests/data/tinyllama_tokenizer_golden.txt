@@ -1,0 +1,36 @@
+# Token IDs from llama.cpp's llama-tokenize (commit 279ba5e) for
+# models/tinyllama-1.1b-chat-v1.0.Q8_0.gguf, with BOS. Pairs of lines:
+#   text <text>    with \n for a newline and \\ for a backslash
+#   ids <ids...>
+# None contain special-token text such as </s>: llama.cpp parses that as a
+# special token and kestrel, like run.c, does not.
+
+text Once upon a time
+ids 1 9038 2501 263 931
+
+text Hello, world! How are you doing today?
+ids 1 15043 29892 3186 29991 1128 526 366 2599 9826 29973
+
+text The year 2024 had 365 days; pi is 3.14159.
+ids 1 450 1629 29871 29906 29900 29906 29946 750 29871 29941 29953 29945 3841 29936 2930 338 29871 29941 29889 29896 29946 29896 29945 29929 29889
+
+text line one\nline two\n\nline four
+ids 1 1196 697 13 1220 1023 13 13 1220 3023
+
+text   leading spaces and double  spaces
+ids 1 1678 25369 8162 322 3765 259 22854
+
+text café naïve résumé
+ids 1 5777 29888 29948 1055 30085 345 6896 398 29948
+
+text 日本語のテキスト
+ids 1 29871 30325 30346 30968 30199 30572 30454 30255 30279
+
+text emoji 🦙 llama
+ids 1 953 3848 29875 29871 243 162 169 156 11829 29874
+
+text unknown char ⨌ here
+ids 1 9815 1373 29871 229 171 143 1244
+
+text x
+ids 1 921

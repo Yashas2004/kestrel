@@ -3,6 +3,8 @@
 #include <cstddef>
 #include <string>
 
+#include "kestrel/weights.hpp"
+
 namespace kestrel {
 
 // A read-only memory mapping of a whole file. The mapping is removed when the
@@ -29,7 +31,8 @@ class MappedFile {
     std::size_t size_ = 0;
 };
 
-// Hyperparameters from a llama2.c checkpoint header.
+// Llama hyperparameters. A llama2.c checkpoint header gives the integers;
+// the rest keep llama2.c's fixed values. A GGUF file gives all of them.
 struct ModelConfig {
     std::size_t dim = 0;         // transformer width
     std::size_t hidden_dim = 0;  // FFN width
@@ -39,6 +42,8 @@ struct ModelConfig {
     std::size_t vocab_size = 0;
     std::size_t seq_len = 0;        // maximum sequence length
     bool shared_classifier = true;  // logits use the token embedding table
+    float rope_theta = 10000.0f;    // RoPE base frequency
+    float norm_eps = 1e-5f;         // RMSNorm epsilon
 
     std::size_t head_dim() const { return dim / n_heads; }
     std::size_t kv_dim() const { return n_kv_heads * head_dim(); }
@@ -77,6 +82,9 @@ class Model {
     LayerWeights layer(std::size_t l) const;
     const float* rms_final() const { return rms_final_; }    // [dim]
     const float* classifier() const { return classifier_; }  // [vocab, dim]
+
+    // All weights as format-independent views (all F32), for the Transformer.
+    LlamaWeights weights() const;
 
    private:
     MappedFile file_;

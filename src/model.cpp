@@ -230,3 +230,43 @@ LayerWeights Model::layer(std::size_t l) const {
 }
 
 }  // namespace kestrel
+
+namespace kestrel {
+
+namespace {
+
+Matrix f32_matrix(const float* data, std::size_t rows, std::size_t cols) {
+    Matrix m;
+    m.type = WeightType::F32;
+    m.data = data;
+    m.rows = rows;
+    m.cols = cols;
+    return m;
+}
+
+}  // namespace
+
+LlamaWeights Model::weights() const {
+    const ModelConfig& c = config_;
+    LlamaWeights w;
+    w.token_embedding = f32_matrix(token_embedding_, c.vocab_size, c.dim);
+    for (std::size_t l = 0; l < c.n_layers; ++l) {
+        const LayerWeights lw = layer(l);
+        LayerMatrices m;
+        m.attn_norm = lw.rms_att;
+        m.wq = f32_matrix(lw.wq, c.dim, c.dim);
+        m.wk = f32_matrix(lw.wk, c.kv_dim(), c.dim);
+        m.wv = f32_matrix(lw.wv, c.kv_dim(), c.dim);
+        m.wo = f32_matrix(lw.wo, c.dim, c.dim);
+        m.ffn_norm = lw.rms_ffn;
+        m.w_gate = f32_matrix(lw.w1, c.hidden_dim, c.dim);
+        m.w_down = f32_matrix(lw.w2, c.dim, c.hidden_dim);
+        m.w_up = f32_matrix(lw.w3, c.hidden_dim, c.dim);
+        w.layers.push_back(m);
+    }
+    w.output_norm = rms_final_;
+    w.output = f32_matrix(classifier_, c.vocab_size, c.dim);
+    return w;
+}
+
+}  // namespace kestrel
