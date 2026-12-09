@@ -229,6 +229,63 @@ TEST(Ops, GemvIsCorrectAtAnyThreadCount) {
 #endif
 }
 
+// matvec(W[out, in], x[in]) against matmul_naive(W, x as [in, 1]), at every
+// thread count. Each y[o] is one row's dot product, computed by one thread
+// in a fixed order, so results must also be bit-identical across threads.
+void check_matvec(std::size_t out, std::size_t in, unsigned seed) {
+    SCOPED_TRACE("matvec " + std::to_string(out) + "x" + std::to_string(in));
+    ThreadCountGuard guard;
+    const int thread_counts[] = {1, 2, 4, kestrel::get_num_threads()};
+    constexpr float kRelTol = 1e-4f;
+
+    const Tensor W = random_tensor({out, in}, seed);
+    const Tensor x_column = random_tensor({in, 1}, seed + 1);
+    const Tensor x(Shape{in}, std::vector<float>(x_column.data(), x_column.data() + in));
+    const Tensor expected = ops::matmul_naive(W, x_column);  // [out, 1]
+
+    kestrel::set_num_threads(1);
+    const Tensor single = ops::matvec(W, x);
+
+    for (int threads : thread_counts) {
+        SCOPED_TRACE(std::to_string(threads) + " threads");
+        kestrel::set_num_threads(threads);
+        const Tensor y = ops::matvec(W, x);
+        ASSERT_EQ(y.shape(), (Shape{out}));
+        for (std::size_t o = 0; o < out; ++o) {
+            const float ref = expected.data()[o];
+            ASSERT_NEAR(y.data()[o], ref, kRelTol * std::max(1.0f, std::fabs(ref))) << "row " << o;
+            ASSERT_EQ(y.data()[o], single.data()[o]) << "row " << o;
+        }
+    }
+}
+
+TEST(Ops, MatvecMatchesNaive) {
+    check_matvec(1, 1, 700);
+    check_matvec(7, 33, 702);  // 33 = 32 + scalar tail of 1
+    check_matvec(4096, 4096, 704);
+    // ~45M multiply-adds through the unoptimized naive reference: Release only.
+#ifdef NDEBUG
+    check_matvec(11008, 4096, 706);
+#endif
+}
+
+TEST(Ops, MatvecRawPointerMatchesTensorVersion) {
+    const Tensor W = random_tensor({5, 40}, 710);
+    const Tensor x = Tensor(Shape{40}, std::vector<float>(40, 0.25f));
+    std::vector<float> y(5, -1.0f);
+    ops::matvec(W.data(), x.data(), y.data(), 5, 40);
+    const Tensor expected = ops::matvec(W, x);
+    for (std::size_t o = 0; o < 5; ++o) {
+        EXPECT_EQ(y[o], expected.data()[o]);
+    }
+}
+
+TEST(Ops, MatvecRejectsBadShapes) {
+    EXPECT_THROW(ops::matvec(Tensor(Shape{3, 4}), Tensor(Shape{5})), std::invalid_argument);
+    EXPECT_THROW(ops::matvec(Tensor(Shape{3, 4}), Tensor(Shape{4, 1})), std::invalid_argument);
+    EXPECT_THROW(ops::matvec(Tensor(Shape{12}), Tensor(Shape{4})), std::invalid_argument);
+}
+
 TEST(Threading, SetNumThreadsRejectsLessThanOne) {
     EXPECT_THROW(kestrel::set_num_threads(0), std::invalid_argument);
     EXPECT_THROW(kestrel::set_num_threads(-3), std::invalid_argument);

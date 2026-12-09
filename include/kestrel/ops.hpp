@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstddef>
+
 #include "kestrel/tensor.hpp"
 
 // Core tensor operations used by transformer inference.
@@ -27,6 +29,16 @@ Tensor matmul_blocked(const Tensor& a, const Tensor& b);
 // Same result as matmul, computed with a simple triple loop. Slow, but easy
 // to verify by eye, so tests use it as the reference for matmul.
 Tensor matmul_naive(const Tensor& a, const Tensor& b);
+
+// Matrix-vector product for weights stored [out, in] (row-major, as in
+// llama2.c checkpoints): y[o] = dot(W[o, :], x). W is [out, in], x is [in];
+// returns [out]. Rows are split across threads.
+Tensor matvec(const Tensor& W, const Tensor& x);
+
+// Same, on raw arrays: W has out * in floats, x has in, y receives out.
+// Writes into y and allocates nothing; for weights that are not Tensors
+// (e.g. memory-mapped checkpoints). y must not overlap W or x.
+void matvec(const float* W, const float* x, float* y, std::size_t out, std::size_t in);
 
 // Softmax over the last dimension of a 2D tensor (each row sums to 1).
 Tensor softmax(const Tensor& x);

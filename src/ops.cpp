@@ -517,6 +517,46 @@ Tensor matmul_packed_impl(const Tensor& a, const Tensor& b, const MatmulDims& di
 
 #endif  // KESTREL_HAVE_AVX2_FMA
 
+// ---------------------------------------------------------------------------
+// Row-dot matvec for weights stored [out, in] (the llama2.c layout):
+// y[o] = dot(W[o, :], x).
+
+// Dot product of two length-n float arrays. With AVX2/FMA it keeps four
+// independent 8-wide accumulators: one accumulator would make every FMA wait
+// for the previous one (4-cycle latency), and for small matrices that stay in
+// cache that latency, not memory, would set the speed.
+float dot(const float* __restrict__ a, const float* __restrict__ b, std::size_t n) {
+    std::size_t i = 0;
+    float total = 0.0f;
+#if defined(KESTREL_HAVE_AVX2_FMA)
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    __m256 acc2 = _mm256_setzero_ps();
+    __m256 acc3 = _mm256_setzero_ps();
+    for (; i + 32 <= n; i += 32) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8), acc1);
+        acc2 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 16), _mm256_loadu_ps(b + i + 16), acc2);
+        acc3 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 24), _mm256_loadu_ps(b + i + 24), acc3);
+    }
+    for (; i + 8 <= n; i += 8) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc0);
+    }
+    // Add the four accumulators, then the 8 lanes of the result.
+    const __m256 sum4 = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
+    alignas(32) float lanes[8];
+    _mm256_store_ps(lanes, sum4);
+    for (std::size_t lane = 0; lane < 8; ++lane) {
+        total += lanes[lane];
+    }
+#endif
+    // Scalar tail (and the whole loop without AVX2/FMA).
+    for (; i < n; ++i) {
+        total += a[i] * b[i];
+    }
+    return total;
+}
+
 }  // namespace
 
 Tensor add(const Tensor& a, const Tensor& b) {
@@ -588,6 +628,38 @@ Tensor matmul(const Tensor& a, const Tensor& b) {
     // fall back to the portable cache-blocked version.
     return matmul_blocked_impl(a, b, dims);
 #endif
+}
+
+void matvec(const float* W, const float* x, float* y, std::size_t out, std::size_t in) {
+    // Each thread takes a contiguous range of output rows (schedule(static)).
+    // Unlike the column-chunk gemv, a row's result is written to y exactly
+    // once, after its whole dot product is done. Two threads only share a
+    // cache line of y where their ranges meet, and each writes that line a
+    // handful of times per call, so false sharing costs nothing measurable.
+    // static (not dynamic) is fine: every row is the same amount of work, and
+    // with no reuse between rows there is nothing for a smarter split to gain.
+    [[maybe_unused]] const bool use_threads = out * in >= kParallelMinWork;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (use_threads)
+#endif
+    for (std::size_t o = 0; o < out; ++o) {
+        y[o] = dot(W + o * in, x, in);
+    }
+}
+
+Tensor matvec(const Tensor& W, const Tensor& x) {
+    require_ndim("matvec", "W", W, 2);
+    require_ndim("matvec", "x", x, 1);
+    const std::size_t out = W.shape()[0];
+    const std::size_t in = W.shape()[1];
+    if (x.shape()[0] != in) {
+        throw std::invalid_argument("matvec: W " + shape_to_string(W.shape()) +
+                                    " needs x of length " + std::to_string(in) + ", got " +
+                                    shape_to_string(x.shape()));
+    }
+    Tensor y(Tensor::Shape{out});
+    matvec(W.data(), x.data(), y.data(), out, in);
+    return y;
 }
 
 Tensor softmax(const Tensor& x) {

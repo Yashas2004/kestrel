@@ -99,6 +99,30 @@ BENCHMARK(BM_Gemv)
     ->UseRealTime()
     ->Unit(benchmark::kMicrosecond);
 
+// Row-dot matvec on [out, in] weights: W[N, 4096] * x[4096]. Same weight
+// bytes as BM_Gemv with the same N, so the BW counters compare directly.
+void BM_Matvec(benchmark::State& state) {
+    constexpr std::size_t in = 4096;
+    const auto out = static_cast<std::size_t>(state.range(0));
+    kestrel::set_num_threads(static_cast<int>(state.range(1)));
+    const Tensor w = random_tensor({out, in}, 8);
+    const Tensor x = random_tensor({in}, 9);
+
+    for (auto _ : state) {
+        Tensor y = ops::matvec(w, x);
+        benchmark::DoNotOptimize(y.data());
+    }
+
+    const double weight_bytes = static_cast<double>(in) * static_cast<double>(out) * sizeof(float);
+    state.counters["BW"] = benchmark::Counter(
+        weight_bytes * static_cast<double>(state.iterations()), benchmark::Counter::kIsRate);
+}
+BENCHMARK(BM_Matvec)
+    ->ArgNames({"N", "threads"})
+    ->ArgsProduct({{4096, 11008}, {1, 6}})
+    ->UseRealTime()
+    ->Unit(benchmark::kMicrosecond);
+
 void BM_Softmax(benchmark::State& state) {
     const Tensor x = random_tensor({64, 4096}, 3);
     for (auto _ : state) {

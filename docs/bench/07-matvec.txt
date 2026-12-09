@@ -1,0 +1,51 @@
+CPU: 13th Gen Intel(R) Core(TM) i5-13450HX (6 P-cores w/ HT + 4 E-cores = 16 threads; WSL2 reports 8x2)
+Build: Release (-O3 -DNDEBUG -march=native), OpenMP, KESTREL_SANITIZE=OFF, c++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+BM_Matvec: W[N,4096] x[4096], row-dot (llama2.c layout). BM_Gemv: x[1,4096] W[4096,N], column chunks. Same weight bytes per N.
+Read-only STREAM ceiling from docs/bench/05: 58.5 GB/s (6 threads), 24.2 GB/s (1 thread).
+Command: ./build-release/bench/kestrel_bench --benchmark_filter=(Matvec|Gemv)/N:(4096|11008)/threads:(1|6)/ --benchmark_repetitions=5 --benchmark_report_aggregates_only=true
+Real (wall) time. BW = weight bytes read per second.
+
+2026-12-09T16:15:03+00:00
+Running ./build-release/bench/kestrel_bench
+Run on (16 X 2611.2 MHz CPU s)
+CPU Caches:
+  L1 Data 48 KiB (x8)
+  L1 Instruction 32 KiB (x8)
+  L2 Unified 1280 KiB (x8)
+  L3 Unified 20480 KiB (x1)
+Load Average: 0.57, 0.56, 1.02
+-------------------------------------------------------------------------------------------------------
+Benchmark                                             Time             CPU   Iterations UserCounters...
+-------------------------------------------------------------------------------------------------------
+BM_Gemv/N:4096/threads:1/real_time_mean            5411 us         5903 us            5 BW=12.4045G/s
+BM_Gemv/N:4096/threads:1/real_time_median          5363 us         5851 us            5 BW=12.5122G/s
+BM_Gemv/N:4096/threads:1/real_time_stddev          81.3 us         88.7 us            5 BW=183.936M/s
+BM_Gemv/N:4096/threads:1/real_time_cv              1.50 %          1.50 %             5 BW=1.48%
+BM_Gemv/N:11008/threads:1/real_time_mean          11283 us        12308 us            5 BW=15.9857G/s
+BM_Gemv/N:11008/threads:1/real_time_median        11236 us        12257 us            5 BW=16.0518G/s
+BM_Gemv/N:11008/threads:1/real_time_stddev         83.2 us         90.7 us            5 BW=117.58M/s
+BM_Gemv/N:11008/threads:1/real_time_cv             0.74 %          0.74 %             5 BW=0.74%
+BM_Gemv/N:4096/threads:6/real_time_mean            1534 us         1673 us            5 BW=43.7946G/s
+BM_Gemv/N:4096/threads:6/real_time_median          1532 us         1671 us            5 BW=43.8013G/s
+BM_Gemv/N:4096/threads:6/real_time_stddev          48.4 us         52.7 us            5 BW=1.38762G/s
+BM_Gemv/N:4096/threads:6/real_time_cv              3.15 %          3.15 %             5 BW=3.17%
+BM_Gemv/N:11008/threads:6/real_time_mean           4253 us         4639 us            5 BW=42.4182G/s
+BM_Gemv/N:11008/threads:6/real_time_median         4264 us         4650 us            5 BW=42.3012G/s
+BM_Gemv/N:11008/threads:6/real_time_stddev         74.8 us         81.6 us            5 BW=749.307M/s
+BM_Gemv/N:11008/threads:6/real_time_cv             1.76 %          1.76 %             5 BW=1.77%
+BM_Matvec/N:4096/threads:1/real_time_mean          3501 us         3637 us            5 BW=19.2428G/s
+BM_Matvec/N:4096/threads:1/real_time_median        3433 us         3625 us            5 BW=19.5504G/s
+BM_Matvec/N:4096/threads:1/real_time_stddev         248 us         73.3 us            5 BW=1.34735G/s
+BM_Matvec/N:4096/threads:1/real_time_cv            7.09 %          2.01 %             5 BW=7.00%
+BM_Matvec/N:11008/threads:1/real_time_mean         8471 us         9241 us            5 BW=21.2989G/s
+BM_Matvec/N:11008/threads:1/real_time_median       8400 us         9163 us            5 BW=21.471G/s
+BM_Matvec/N:11008/threads:1/real_time_stddev        194 us          212 us            5 BW=476.814M/s
+BM_Matvec/N:11008/threads:1/real_time_cv           2.29 %          2.29 %             5 BW=2.24%
+BM_Matvec/N:4096/threads:6/real_time_mean          1166 us         1272 us            5 BW=57.616G/s
+BM_Matvec/N:4096/threads:6/real_time_median        1165 us         1271 us            5 BW=57.6035G/s
+BM_Matvec/N:4096/threads:6/real_time_stddev        34.4 us         37.6 us            5 BW=1.70217G/s
+BM_Matvec/N:4096/threads:6/real_time_cv            2.95 %          2.95 %             5 BW=2.95%
+BM_Matvec/N:11008/threads:6/real_time_mean         3425 us         3736 us            5 BW=52.6745G/s
+BM_Matvec/N:11008/threads:6/real_time_median       3402 us         3711 us            5 BW=53.0099G/s
+BM_Matvec/N:11008/threads:6/real_time_stddev       62.3 us         67.9 us            5 BW=946.106M/s
+BM_Matvec/N:11008/threads:6/real_time_cv           1.82 %          1.82 %             5 BW=1.80%
