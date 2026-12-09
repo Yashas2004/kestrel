@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Downloads the stories15M model, the llama2.c tokenizer and TinyLlama 1.1B
-# Chat (GGUF Q8_0) into models/, and clones + builds the reference
+# Chat (GGUF Q8_0 and Q4_0) into models/, and clones + builds the reference
 # implementations into tools/ref/: Karpathy's llama2.c (run.c) and llama.cpp.
 # Both directories are gitignored.
 #
@@ -32,6 +32,9 @@ download "https://github.com/karpathy/llama2.c/raw/master/tokenizer.bin" \
 # TinyLlama 1.1B Chat, GGUF Q8_0 (~1.2 GB).
 download "https://huggingface.co/TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF/resolve/main/tinyllama-1.1b-chat-v1.0.Q8_0.gguf" \
     "${models_dir}/tinyllama-1.1b-chat-v1.0.Q8_0.gguf"
+# The same model in GGUF Q4_0 (~640 MB); see gguf_dump for its tensor types.
+download "https://huggingface.co/TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF/resolve/main/tinyllama-1.1b-chat-v1.0.Q4_0.gguf" \
+    "${models_dir}/tinyllama-1.1b-chat-v1.0.Q4_0.gguf"
 
 if [[ ! -d "${ref_dir}/.git" ]]; then
     mkdir -p "$(dirname "${ref_dir}")"
