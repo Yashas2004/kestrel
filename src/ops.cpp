@@ -259,21 +259,25 @@ std::size_t round_up(std::size_t value, std::size_t multiple) {
     return (value + multiple - 1) / multiple * multiple;
 }
 
-// A float buffer aligned to 64 bytes (one cache line, and enough for
-// aligned 32-byte AVX loads). Freed automatically when it goes out of scope.
+// A grow-only float buffer aligned to 64 bytes (one cache line, and enough
+// for aligned 32-byte AVX loads). Freed automatically when it is destroyed.
 class AlignedBuffer {
    public:
-    explicit AlignedBuffer(std::size_t count) {
-        // std::aligned_alloc needs the byte size to be a multiple of the alignment.
-        const std::size_t bytes = round_up(count * sizeof(float), kAlignment);
-        void* raw = std::aligned_alloc(kAlignment, bytes);
-        if (raw == nullptr) {
-            throw std::bad_alloc();
+    // Returns storage for at least `count` floats. Reallocates only when the
+    // buffer is too small; the old contents are not kept.
+    float* reserve(std::size_t count) {
+        if (count > capacity_) {
+            // std::aligned_alloc needs the byte size to be a multiple of the alignment.
+            const std::size_t bytes = round_up(count * sizeof(float), kAlignment);
+            void* raw = std::aligned_alloc(kAlignment, bytes);
+            if (raw == nullptr) {
+                throw std::bad_alloc();
+            }
+            ptr_.reset(static_cast<float*>(raw));
+            capacity_ = bytes / sizeof(float);
         }
-        ptr_.reset(static_cast<float*>(raw));
+        return ptr_.get();
     }
-
-    float* get() { return ptr_.get(); }
 
    private:
     static constexpr std::size_t kAlignment = 64;
@@ -282,6 +286,7 @@ class AlignedBuffer {
         void operator()(float* p) const { std::free(p); }
     };
     std::unique_ptr<float, FreeDeleter> ptr_;
+    std::size_t capacity_ = 0;
 };
 
 // Copies one NR-wide column panel of B into dst: kc rows of `width` columns
@@ -410,8 +415,22 @@ Tensor matmul_packed_impl(const Tensor& a, const Tensor& b, const MatmulDims& di
     //
     // We use (b): it never does redundant work, and the extra memory is small
     // next to the matrices themselves.
-    AlignedBuffer packed_a(num_a_panels * kMR * kc_max);
-    AlignedBuffer packed_b(kc_max * round_up(std::min(kNC, N), kNR));
+    //
+    // The buffers are kept between calls (per calling thread) instead of
+    // allocated per call. Together they are about 1 MiB at N = 512; glibc
+    // returns memory that large to the OS when it is freed, so a fresh
+    // allocation every call paid for page faults and page zeroing each time,
+    // which cost ~20% of a single-threaded 512^3 matmul. The memory stays
+    // allocated until the calling thread exits: M KiB for A plus up to 4 MiB
+    // for B.
+    //
+    // thread_local resolves to the *current* thread's copy, and OpenMP
+    // workers are different threads, so take plain pointers here and use
+    // only those inside the parallel region.
+    thread_local AlignedBuffer packed_a_storage;
+    thread_local AlignedBuffer packed_b_storage;
+    float* const packed_a = packed_a_storage.reserve(num_a_panels * kMR * kc_max);
+    float* const packed_b = packed_b_storage.reserve(kc_max * round_up(std::min(kNC, N), kNR));
 
     // One parallel region for the whole call. Every thread runs the jc and pc
     // loops itself (same values, same order); the `omp for` loops inside
@@ -438,7 +457,7 @@ Tensor matmul_packed_impl(const Tensor& a, const Tensor& b, const MatmulDims& di
                 for (std::size_t panel = 0; panel < num_b_panels; ++panel) {
                     const std::size_t j0 = panel * kNR;
                     pack_b_panel(B + pc * N + jc + j0, N, kc, std::min(kNR, nc - j0),
-                                 packed_b.get() + panel * kc * kNR);
+                                 packed_b + panel * kc * kNR);
                 }
 
 #ifdef _OPENMP
@@ -447,7 +466,7 @@ Tensor matmul_packed_impl(const Tensor& a, const Tensor& b, const MatmulDims& di
                 for (std::size_t panel = 0; panel < num_a_panels; ++panel) {
                     const std::size_t i0 = panel * kMR;
                     pack_a(A + i0 * K + pc, K, std::min(kMR, M - i0), kc,
-                           packed_a.get() + panel * kc * kMR);
+                           packed_a + panel * kc * kMR);
                 }
 
                 // Each tile is one MC-row block of A times one NR-wide panel
@@ -476,11 +495,11 @@ Tensor matmul_packed_impl(const Tensor& a, const Tensor& b, const MatmulDims& di
                     const std::size_t jr = (tile % num_b_panels) * kNR;
                     const std::size_t mc = std::min(kMC, M - ic);
                     const std::size_t nr = std::min(kNR, nc - jr);
-                    const float* b_panel = packed_b.get() + (jr / kNR) * kc * kNR;
+                    const float* b_panel = packed_b + (jr / kNR) * kc * kNR;
 
                     for (std::size_t ir = 0; ir < mc; ir += kMR) {
                         const std::size_t mr = std::min(kMR, mc - ir);
-                        const float* a_panel = packed_a.get() + ((ic + ir) / kMR) * kc * kMR;
+                        const float* a_panel = packed_a + ((ic + ir) / kMR) * kc * kMR;
                         float* c_block = C + (ic + ir) * N + (jc + jr);
 
                         if (mr == kMR && nr == kNR) {

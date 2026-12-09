@@ -223,7 +223,10 @@ TEST(Ops, GemvIsCorrectAtAnyThreadCount) {
     check_matmul_at_all_thread_counts(1, 1, 1, 600);
     check_matmul_at_all_thread_counts(1, 7, 33, 602);
     check_matmul_at_all_thread_counts(1, 4096, 4096, 604);
+    // ~7 s in a Debug + ASan build, so only in optimized builds.
+#ifdef NDEBUG
     check_matmul_at_all_thread_counts(1, 4096, 11008, 606);
+#endif
 }
 
 TEST(Threading, SetNumThreadsRejectsLessThanOne) {
