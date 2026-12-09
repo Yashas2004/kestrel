@@ -1,0 +1,158 @@
+CPU: 13th Gen Intel(R) Core(TM) i5-13450HX (6 P-cores w/ HT + 4 E-cores = 16 threads; WSL2 reports 8x2)
+Build: Release (-O3 -DNDEBUG -march=native), OpenMP (libgomp, default env), KESTREL_SANITIZE=OFF, c++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+Packed: MR=6 NR=16 MC=72 KC=256 NC=4080; ic loop schedule(dynamic,1)
+Command: ./build-release/bench/kestrel_bench --benchmark_repetitions=5 --benchmark_report_aggregates_only=true
+Note: BM_MatmulThreads uses real (wall) time; other benchmarks report CPU time.
+
+2026-12-09T15:44:40+00:00
+Running ./build-release/bench/kestrel_bench
+Run on (16 X 2611.2 MHz CPU s)
+CPU Caches:
+  L1 Data 48 KiB (x8)
+  L1 Instruction 32 KiB (x8)
+  L2 Unified 1280 KiB (x8)
+  L3 Unified 20480 KiB (x1)
+Load Average: 0.99, 0.31, 0.11
+--------------------------------------------------------------------------------------------------------------
+Benchmark                                                    Time             CPU   Iterations UserCounters...
+--------------------------------------------------------------------------------------------------------------
+BM_MatmulNaive/128_mean                                  0.124 ms        0.133 ms            5 FLOPS=31.5386G/s
+BM_MatmulNaive/128_median                                0.124 ms        0.133 ms            5 FLOPS=31.5904G/s
+BM_MatmulNaive/128_stddev                                0.000 ms        0.000 ms            5 FLOPS=113.487M/s
+BM_MatmulNaive/128_cv                                     0.36 %          0.36 %             5 FLOPS=0.36%
+BM_MatmulNaive/256_mean                                   1.01 ms         1.10 ms            5 FLOPS=30.6093G/s
+BM_MatmulNaive/256_median                                 1.01 ms         1.10 ms            5 FLOPS=30.6232G/s
+BM_MatmulNaive/256_stddev                                0.005 ms        0.003 ms            5 FLOPS=83.7256M/s
+BM_MatmulNaive/256_cv                                     0.50 %          0.27 %             5 FLOPS=0.27%
+BM_MatmulNaive/512_mean                                   8.76 ms         9.56 ms            5 FLOPS=28.0881G/s
+BM_MatmulNaive/512_median                                 8.77 ms         9.57 ms            5 FLOPS=28.0572G/s
+BM_MatmulNaive/512_stddev                                0.066 ms        0.072 ms            5 FLOPS=211.685M/s
+BM_MatmulNaive/512_cv                                     0.75 %          0.75 %             5 FLOPS=0.75%
+BM_MatmulNaive/1024_mean                                  90.1 ms         98.3 ms            5 FLOPS=21.8458G/s
+BM_MatmulNaive/1024_median                                90.2 ms         98.4 ms            5 FLOPS=21.819G/s
+BM_MatmulNaive/1024_stddev                                1.14 ms         1.24 ms            5 FLOPS=277.429M/s
+BM_MatmulNaive/1024_cv                                    1.27 %          1.27 %             5 FLOPS=1.27%
+BM_MatmulBlocked/128_mean                                0.103 ms        0.113 ms            5 FLOPS=37.2218G/s
+BM_MatmulBlocked/128_median                              0.103 ms        0.113 ms            5 FLOPS=37.211G/s
+BM_MatmulBlocked/128_stddev                              0.000 ms        0.000 ms            5 FLOPS=90.4233M/s
+BM_MatmulBlocked/128_cv                                   0.24 %          0.24 %             5 FLOPS=0.24%
+BM_MatmulBlocked/256_mean                                0.833 ms        0.909 ms            5 FLOPS=36.9238G/s
+BM_MatmulBlocked/256_median                              0.832 ms        0.908 ms            5 FLOPS=36.9526G/s
+BM_MatmulBlocked/256_stddev                              0.002 ms        0.003 ms            5 FLOPS=102.229M/s
+BM_MatmulBlocked/256_cv                                   0.28 %          0.28 %             5 FLOPS=0.28%
+BM_MatmulBlocked/512_mean                                 7.28 ms         7.94 ms            5 FLOPS=33.8103G/s
+BM_MatmulBlocked/512_median                               7.27 ms         7.93 ms            5 FLOPS=33.8578G/s
+BM_MatmulBlocked/512_stddev                              0.057 ms        0.063 ms            5 FLOPS=265.215M/s
+BM_MatmulBlocked/512_cv                                   0.79 %          0.79 %             5 FLOPS=0.78%
+BM_MatmulBlocked/1024_mean                                73.9 ms         80.6 ms            5 FLOPS=26.6432G/s
+BM_MatmulBlocked/1024_median                              74.4 ms         81.1 ms            5 FLOPS=26.4712G/s
+BM_MatmulBlocked/1024_stddev                              1.75 ms         1.91 ms            5 FLOPS=630.511M/s
+BM_MatmulBlocked/1024_cv                                  2.37 %          2.37 %             5 FLOPS=2.37%
+BM_MatmulPacked/128_mean                                 0.035 ms        0.038 ms            5 FLOPS=109.276G/s
+BM_MatmulPacked/128_median                               0.035 ms        0.038 ms            5 FLOPS=109.395G/s
+BM_MatmulPacked/128_stddev                               0.000 ms        0.000 ms            5 FLOPS=652.803M/s
+BM_MatmulPacked/128_cv                                    0.60 %          0.60 %             5 FLOPS=0.60%
+BM_MatmulPacked/256_mean                                 0.251 ms        0.273 ms            5 FLOPS=122.703G/s
+BM_MatmulPacked/256_median                               0.251 ms        0.274 ms            5 FLOPS=122.524G/s
+BM_MatmulPacked/256_stddev                               0.001 ms        0.001 ms            5 FLOPS=427.176M/s
+BM_MatmulPacked/256_cv                                    0.35 %          0.35 %             5 FLOPS=0.35%
+BM_MatmulPacked/512_mean                                  1.99 ms         2.17 ms            5 FLOPS=123.774G/s
+BM_MatmulPacked/512_median                                1.98 ms         2.16 ms            5 FLOPS=124.297G/s
+BM_MatmulPacked/512_stddev                               0.025 ms        0.028 ms            5 FLOPS=1.54736G/s
+BM_MatmulPacked/512_cv                                    1.26 %          1.27 %             5 FLOPS=1.25%
+BM_MatmulPacked/1024_mean                                 16.9 ms         17.9 ms            5 FLOPS=119.668G/s
+BM_MatmulPacked/1024_median                               16.9 ms         18.0 ms            5 FLOPS=119.264G/s
+BM_MatmulPacked/1024_stddev                              0.176 ms        0.187 ms            5 FLOPS=1.24883G/s
+BM_MatmulPacked/1024_cv                                   1.04 %          1.04 %             5 FLOPS=1.04%
+BM_MatmulThreads/N:512/threads:1/real_time_mean           2.04 ms         2.17 ms            5 FLOPS=131.829G/s
+BM_MatmulThreads/N:512/threads:1/real_time_median         2.03 ms         2.16 ms            5 FLOPS=132.463G/s
+BM_MatmulThreads/N:512/threads:1/real_time_stddev        0.017 ms        0.018 ms            5 FLOPS=1.07438G/s
+BM_MatmulThreads/N:512/threads:1/real_time_cv             0.82 %          0.82 %             5 FLOPS=0.81%
+BM_MatmulThreads/N:1024/threads:1/real_time_mean          17.4 ms         18.0 ms            5 FLOPS=123.411G/s
+BM_MatmulThreads/N:1024/threads:1/real_time_median        17.3 ms         18.0 ms            5 FLOPS=124.161G/s
+BM_MatmulThreads/N:1024/threads:1/real_time_stddev       0.218 ms        0.197 ms            5 FLOPS=1.53418G/s
+BM_MatmulThreads/N:1024/threads:1/real_time_cv            1.26 %          1.09 %             5 FLOPS=1.24%
+BM_MatmulThreads/N:2048/threads:1/real_time_mean           140 ms          145 ms            5 FLOPS=122.287G/s
+BM_MatmulThreads/N:2048/threads:1/real_time_median         140 ms          145 ms            5 FLOPS=122.444G/s
+BM_MatmulThreads/N:2048/threads:1/real_time_stddev        1.27 ms         1.31 ms            5 FLOPS=1.09527G/s
+BM_MatmulThreads/N:2048/threads:1/real_time_cv            0.90 %          0.90 %             5 FLOPS=0.90%
+BM_MatmulThreads/N:512/threads:2/real_time_mean           1.19 ms         1.28 ms            5 FLOPS=225.792G/s
+BM_MatmulThreads/N:512/threads:2/real_time_median         1.19 ms         1.27 ms            5 FLOPS=225.579G/s
+BM_MatmulThreads/N:512/threads:2/real_time_stddev        0.021 ms        0.026 ms            5 FLOPS=3.91792G/s
+BM_MatmulThreads/N:512/threads:2/real_time_cv             1.73 %          2.07 %             5 FLOPS=1.74%
+BM_MatmulThreads/N:1024/threads:2/real_time_mean          8.75 ms         9.55 ms            5 FLOPS=245.345G/s
+BM_MatmulThreads/N:1024/threads:2/real_time_median        8.76 ms         9.56 ms            5 FLOPS=245.149G/s
+BM_MatmulThreads/N:1024/threads:2/real_time_stddev       0.143 ms        0.156 ms            5 FLOPS=4.02249G/s
+BM_MatmulThreads/N:1024/threads:2/real_time_cv            1.64 %          1.64 %             5 FLOPS=1.64%
+BM_MatmulThreads/N:2048/threads:2/real_time_mean          69.7 ms         76.1 ms            5 FLOPS=246.404G/s
+BM_MatmulThreads/N:2048/threads:2/real_time_median        69.7 ms         76.1 ms            5 FLOPS=246.37G/s
+BM_MatmulThreads/N:2048/threads:2/real_time_stddev       0.557 ms        0.608 ms            5 FLOPS=1.9761G/s
+BM_MatmulThreads/N:2048/threads:2/real_time_cv            0.80 %          0.80 %             5 FLOPS=0.80%
+BM_MatmulThreads/N:512/threads:4/real_time_mean          0.750 ms        0.819 ms            5 FLOPS=357.834G/s
+BM_MatmulThreads/N:512/threads:4/real_time_median        0.749 ms        0.817 ms            5 FLOPS=358.262G/s
+BM_MatmulThreads/N:512/threads:4/real_time_stddev        0.012 ms        0.014 ms            5 FLOPS=5.92614G/s
+BM_MatmulThreads/N:512/threads:4/real_time_cv             1.66 %          1.66 %             5 FLOPS=1.66%
+BM_MatmulThreads/N:1024/threads:4/real_time_mean          5.71 ms         6.22 ms            5 FLOPS=376.463G/s
+BM_MatmulThreads/N:1024/threads:4/real_time_median        5.75 ms         6.27 ms            5 FLOPS=373.418G/s
+BM_MatmulThreads/N:1024/threads:4/real_time_stddev       0.104 ms        0.114 ms            5 FLOPS=7.03419G/s
+BM_MatmulThreads/N:1024/threads:4/real_time_cv            1.83 %          1.83 %             5 FLOPS=1.87%
+BM_MatmulThreads/N:2048/threads:4/real_time_mean          42.8 ms         46.7 ms            5 FLOPS=401.18G/s
+BM_MatmulThreads/N:2048/threads:4/real_time_median        43.5 ms         47.4 ms            5 FLOPS=395.116G/s
+BM_MatmulThreads/N:2048/threads:4/real_time_stddev        1.11 ms         1.21 ms            5 FLOPS=10.5716G/s
+BM_MatmulThreads/N:2048/threads:4/real_time_cv            2.60 %          2.60 %             5 FLOPS=2.64%
+BM_MatmulThreads/N:512/threads:6/real_time_mean          0.684 ms        0.746 ms            5 FLOPS=392.299G/s
+BM_MatmulThreads/N:512/threads:6/real_time_median        0.683 ms        0.746 ms            5 FLOPS=392.79G/s
+BM_MatmulThreads/N:512/threads:6/real_time_stddev        0.005 ms        0.005 ms            5 FLOPS=2.66711G/s
+BM_MatmulThreads/N:512/threads:6/real_time_cv             0.68 %          0.68 %             5 FLOPS=0.68%
+BM_MatmulThreads/N:1024/threads:6/real_time_mean          4.95 ms         5.40 ms            5 FLOPS=434.066G/s
+BM_MatmulThreads/N:1024/threads:6/real_time_median        4.96 ms         5.41 ms            5 FLOPS=433.133G/s
+BM_MatmulThreads/N:1024/threads:6/real_time_stddev       0.051 ms        0.056 ms            5 FLOPS=4.52975G/s
+BM_MatmulThreads/N:1024/threads:6/real_time_cv            1.03 %          1.03 %             5 FLOPS=1.04%
+BM_MatmulThreads/N:2048/threads:6/real_time_mean          35.4 ms         38.6 ms            5 FLOPS=485.192G/s
+BM_MatmulThreads/N:2048/threads:6/real_time_median        35.3 ms         38.5 ms            5 FLOPS=487.364G/s
+BM_MatmulThreads/N:2048/threads:6/real_time_stddev       0.742 ms        0.810 ms            5 FLOPS=10.2111G/s
+BM_MatmulThreads/N:2048/threads:6/real_time_cv            2.10 %          2.10 %             5 FLOPS=2.10%
+BM_MatmulThreads/N:512/threads:8/real_time_mean          0.695 ms        0.759 ms            5 FLOPS=386.064G/s
+BM_MatmulThreads/N:512/threads:8/real_time_median        0.692 ms        0.755 ms            5 FLOPS=387.921G/s
+BM_MatmulThreads/N:512/threads:8/real_time_stddev        0.009 ms        0.010 ms            5 FLOPS=4.84699G/s
+BM_MatmulThreads/N:512/threads:8/real_time_cv             1.27 %          1.26 %             5 FLOPS=1.26%
+BM_MatmulThreads/N:1024/threads:8/real_time_mean          4.70 ms         5.13 ms            5 FLOPS=456.722G/s
+BM_MatmulThreads/N:1024/threads:8/real_time_median        4.71 ms         5.14 ms            5 FLOPS=455.549G/s
+BM_MatmulThreads/N:1024/threads:8/real_time_stddev       0.060 ms        0.065 ms            5 FLOPS=5.83343G/s
+BM_MatmulThreads/N:1024/threads:8/real_time_cv            1.27 %          1.28 %             5 FLOPS=1.28%
+BM_MatmulThreads/N:2048/threads:8/real_time_mean          38.3 ms         36.0 ms            5 FLOPS=448.563G/s
+BM_MatmulThreads/N:2048/threads:8/real_time_median        38.7 ms         35.9 ms            5 FLOPS=443.471G/s
+BM_MatmulThreads/N:2048/threads:8/real_time_stddev        1.32 ms        0.299 ms            5 FLOPS=16.0555G/s
+BM_MatmulThreads/N:2048/threads:8/real_time_cv            3.43 %          0.83 %             5 FLOPS=3.58%
+BM_MatmulThreads/N:512/threads:12/real_time_mean         0.922 ms        0.851 ms            5 FLOPS=291.007G/s
+BM_MatmulThreads/N:512/threads:12/real_time_median       0.921 ms        0.850 ms            5 FLOPS=291.533G/s
+BM_MatmulThreads/N:512/threads:12/real_time_stddev       0.006 ms        0.006 ms            5 FLOPS=2.00314G/s
+BM_MatmulThreads/N:512/threads:12/real_time_cv            0.69 %          0.69 %             5 FLOPS=0.69%
+BM_MatmulThreads/N:1024/threads:12/real_time_mean         4.95 ms         4.56 ms            5 FLOPS=434.369G/s
+BM_MatmulThreads/N:1024/threads:12/real_time_median       4.92 ms         4.55 ms            5 FLOPS=436.048G/s
+BM_MatmulThreads/N:1024/threads:12/real_time_stddev      0.095 ms        0.088 ms            5 FLOPS=8.40111G/s
+BM_MatmulThreads/N:1024/threads:12/real_time_cv           1.93 %          1.93 %             5 FLOPS=1.93%
+BM_MatmulThreads/N:2048/threads:12/real_time_mean         37.7 ms         35.3 ms            5 FLOPS=456.663G/s
+BM_MatmulThreads/N:2048/threads:12/real_time_median       38.4 ms         35.5 ms            5 FLOPS=447.055G/s
+BM_MatmulThreads/N:2048/threads:12/real_time_stddev       1.57 ms        0.350 ms            5 FLOPS=20.0799G/s
+BM_MatmulThreads/N:2048/threads:12/real_time_cv           4.16 %          0.99 %             5 FLOPS=4.40%
+BM_MatmulThreads/N:512/threads:16/real_time_mean          1.20 ms         1.20 ms            5 FLOPS=226.323G/s
+BM_MatmulThreads/N:512/threads:16/real_time_median        1.28 ms         1.28 ms            5 FLOPS=209.674G/s
+BM_MatmulThreads/N:512/threads:16/real_time_stddev       0.129 ms        0.128 ms            5 FLOPS=25.7075G/s
+BM_MatmulThreads/N:512/threads:16/real_time_cv           10.74 %         10.67 %             5 FLOPS=11.36%
+BM_MatmulThreads/N:1024/threads:16/real_time_mean         6.29 ms         6.28 ms            5 FLOPS=348.561G/s
+BM_MatmulThreads/N:1024/threads:16/real_time_median       6.62 ms         6.61 ms            5 FLOPS=324.624G/s
+BM_MatmulThreads/N:1024/threads:16/real_time_stddev      0.977 ms        0.968 ms            5 FLOPS=55.7751G/s
+BM_MatmulThreads/N:1024/threads:16/real_time_cv          15.55 %         15.42 %             5 FLOPS=16.00%
+BM_MatmulThreads/N:2048/threads:16/real_time_mean         37.5 ms         37.5 ms            5 FLOPS=458.611G/s
+BM_MatmulThreads/N:2048/threads:16/real_time_median       37.4 ms         37.4 ms            5 FLOPS=459.765G/s
+BM_MatmulThreads/N:2048/threads:16/real_time_stddev       1.69 ms         1.69 ms            5 FLOPS=20.7897G/s
+BM_MatmulThreads/N:2048/threads:16/real_time_cv           4.49 %          4.49 %             5 FLOPS=4.53%
+BM_Softmax_mean                                            914 us          913 us            5 items_per_second=286.976M/s
+BM_Softmax_median                                          916 us          916 us            5 items_per_second=286.192M/s
+BM_Softmax_stddev                                         5.27 us         5.28 us            5 items_per_second=1.65895M/s
+BM_Softmax_cv                                             0.58 %          0.58 %             5 items_per_second=0.58%
+BM_Rmsnorm_mean                                            167 us          167 us            5 items_per_second=1.5657G/s
+BM_Rmsnorm_median                                          168 us          168 us            5 items_per_second=1.55811G/s
+BM_Rmsnorm_stddev                                         1.30 us         1.26 us            5 items_per_second=11.8306M/s
+BM_Rmsnorm_cv                                             0.77 %          0.75 %             5 items_per_second=0.76%

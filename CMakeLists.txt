@@ -48,9 +48,23 @@ endif()
 add_library(kestrel
     src/version.cpp
     src/tensor.cpp
-    src/ops.cpp)
+    src/ops.cpp
+    src/threading.cpp)
 target_include_directories(kestrel PUBLIC include)
 target_link_libraries(kestrel PRIVATE kestrel_warnings kestrel_sanitizers kestrel_native)
+
+# --- OpenMP threads -------------------------------------------------------
+# Parallelizes matmul. With -DKESTREL_OPENMP=OFF everything still builds and
+# runs on a single thread (the code guards OpenMP use with #ifdef _OPENMP).
+#
+# There is deliberately no ThreadSanitizer option: GCC's libgomp is not built
+# with TSan instrumentation, so TSan cannot see its internal barriers and
+# reports false data races in correct OpenMP code.
+option(KESTREL_OPENMP "Use OpenMP threads in matmul" ON)
+if(KESTREL_OPENMP)
+    find_package(OpenMP REQUIRED)
+    target_link_libraries(kestrel PRIVATE OpenMP::OpenMP_CXX)
+endif()
 
 # --- Command-line program ------------------------------------------------
 add_executable(kestrel_cli src/main.cpp)

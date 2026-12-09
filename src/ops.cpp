@@ -14,6 +14,10 @@
 #define KESTREL_HAVE_AVX2_FMA 1
 #endif
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 namespace kestrel::ops {
 
 namespace {
@@ -194,23 +198,21 @@ class AlignedBuffer {
     std::unique_ptr<float, FreeDeleter> ptr_;
 };
 
-// Copies the kc x nc block of B starting at `b` (row length ldb) into
-// NR-wide column panels. Panel p holds columns [p*NR, p*NR + NR), stored
-// row by row: for each of the kc rows, NR consecutive floats. Columns past
-// nc are filled with zero so the micro-kernel can always read a full panel.
-void pack_b(const float* b, std::size_t ldb, std::size_t kc, std::size_t nc, float* dst) {
-    for (std::size_t j0 = 0; j0 < nc; j0 += kNR) {
-        const std::size_t width = std::min(kNR, nc - j0);
-        for (std::size_t p = 0; p < kc; ++p) {
-            const float* src_row = b + p * ldb + j0;
-            for (std::size_t j = 0; j < width; ++j) {
-                dst[j] = src_row[j];
-            }
-            for (std::size_t j = width; j < kNR; ++j) {
-                dst[j] = 0.0f;
-            }
-            dst += kNR;
+// Copies one NR-wide column panel of B into dst: kc rows of `width` columns
+// starting at `b` (row length ldb). Stored row by row, NR floats per row,
+// so the micro-kernel reads it front to back. Columns past `width` (the
+// ragged right edge of B) are filled with zero, so the micro-kernel can
+// always read a full panel.
+void pack_b_panel(const float* b, std::size_t ldb, std::size_t kc, std::size_t width, float* dst) {
+    for (std::size_t p = 0; p < kc; ++p) {
+        const float* src_row = b + p * ldb;
+        for (std::size_t j = 0; j < width; ++j) {
+            dst[j] = src_row[j];
         }
+        for (std::size_t j = width; j < kNR; ++j) {
+            dst[j] = 0.0f;
+        }
+        dst += kNR;
     }
 }
 
@@ -283,6 +285,15 @@ void micro_kernel_edge(std::size_t kc, const float* a, const float* b, float* c,
     }
 }
 
+// Below this many multiply-adds (M * N * K) matmul runs on one thread.
+// 64^3 = 262,144 multiply-adds take roughly 4 microseconds on one core at
+// ~120 GFLOP/s. Starting an OpenMP team and the barrier after every packed
+// block each cost a few microseconds, so threading a problem this size
+// spends about as long coordinating as computing. Below it there is also
+// little to split: work is divided by MC = 72 rows of A, so any M <= 72 is a
+// single block that only one thread can take.
+constexpr std::size_t kParallelMinWork = 64 * 64 * 64;
+
 Tensor matmul_packed_impl(const Tensor& a, const Tensor& b, const MatmulDims& dims) {
     const std::size_t M = dims.m;
     const std::size_t K = dims.k;
@@ -297,35 +308,81 @@ Tensor matmul_packed_impl(const Tensor& a, const Tensor& b, const MatmulDims& di
     const float* B = b.data();
     float* C = out.data();
 
-    // Packing buffers, sized for the largest block this call will need.
     const std::size_t kc_max = std::min(kKC, K);
-    AlignedBuffer packed_a(round_up(std::min(kMC, M), kMR) * kc_max);
+    const std::size_t num_ic_blocks = (M + kMC - 1) / kMC;
+    [[maybe_unused]] const bool use_threads = M * N * K >= kParallelMinWork;
+
+    // Packed B is shared: all threads pack it together, then all read it.
     AlignedBuffer packed_b(kc_max * round_up(std::min(kNC, N), kNR));
 
-    for (std::size_t jc = 0; jc < N; jc += kNC) {
-        const std::size_t nc = std::min(kNC, N - jc);
+    // One parallel region for the whole call. Every thread runs the jc and pc
+    // loops itself (same values, same order); the `omp for` loops inside
+    // divide the work, and their implicit barriers keep the threads in step.
+#ifdef _OPENMP
+#pragma omp parallel if (use_threads)
+#endif
+    {
+        // Each thread packs its own MC x KC block of A, so it needs its own
+        // buffer. (An allocation failure here would call std::terminate,
+        // since exceptions cannot leave an OpenMP region; at 72 KiB per
+        // thread that is not a practical concern.)
+        AlignedBuffer packed_a(round_up(std::min(kMC, M), kMR) * kc_max);
 
-        for (std::size_t pc = 0; pc < K; pc += kKC) {
-            const std::size_t kc = std::min(kKC, K - pc);
-            pack_b(B + pc * N + jc, N, kc, nc, packed_b.get());
+        for (std::size_t jc = 0; jc < N; jc += kNC) {
+            const std::size_t nc = std::min(kNC, N - jc);
+            const std::size_t num_b_panels = (nc + kNR - 1) / kNR;
 
-            for (std::size_t ic = 0; ic < M; ic += kMC) {
-                const std::size_t mc = std::min(kMC, M - ic);
-                pack_a(A + ic * K + pc, K, mc, kc, packed_a.get());
+            for (std::size_t pc = 0; pc < K; pc += kKC) {
+                const std::size_t kc = std::min(kKC, K - pc);
 
-                for (std::size_t jr = 0; jr < nc; jr += kNR) {
-                    const std::size_t nr = std::min(kNR, nc - jr);
-                    const float* b_panel = packed_b.get() + (jr / kNR) * kc * kNR;
+                // Pack B cooperatively, one NR-wide panel per iteration.
+                // The implicit barrier at the end means every panel is
+                // finished before any thread starts reading packed_b.
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+                for (std::size_t panel = 0; panel < num_b_panels; ++panel) {
+                    const std::size_t j0 = panel * kNR;
+                    pack_b_panel(B + pc * N + jc + j0, N, kc, std::min(kNR, nc - j0),
+                                 packed_b.get() + panel * kc * kNR);
+                }
 
-                    for (std::size_t ir = 0; ir < mc; ir += kMR) {
-                        const std::size_t mr = std::min(kMR, mc - ir);
-                        const float* a_panel = packed_a.get() + (ir / kMR) * kc * kMR;
-                        float* c_block = C + (ic + ir) * N + (jc + jr);
+                // Each MC-row block of C is computed by one thread.
+                //
+                // dynamic, 1: a thread takes the next block as soon as it
+                // finishes one. This CPU mixes fast P-cores with slower
+                // E-cores (and hyperthreads that share a core's FMA units),
+                // so equal-sized blocks finish at very different times.
+                // schedule(static) would give each thread a fixed equal share
+                // up front, and every thread would then wait at the barrier
+                // for the slowest core to finish its share. The cost of
+                // dynamic is one atomic counter update per 72-row block,
+                // which is tiny next to the block's work.
+                //
+                // The implicit barrier at the end also matters: no thread
+                // may repack B for the next pc while others still read it.
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 1)
+#endif
+                for (std::size_t block = 0; block < num_ic_blocks; ++block) {
+                    const std::size_t ic = block * kMC;
+                    const std::size_t mc = std::min(kMC, M - ic);
+                    pack_a(A + ic * K + pc, K, mc, kc, packed_a.get());
 
-                        if (mr == kMR && nr == kNR) {
-                            micro_kernel_6x16(kc, a_panel, b_panel, c_block, N);
-                        } else {
-                            micro_kernel_edge(kc, a_panel, b_panel, c_block, N, mr, nr);
+                    for (std::size_t jr = 0; jr < nc; jr += kNR) {
+                        const std::size_t nr = std::min(kNR, nc - jr);
+                        const float* b_panel = packed_b.get() + (jr / kNR) * kc * kNR;
+
+                        for (std::size_t ir = 0; ir < mc; ir += kMR) {
+                            const std::size_t mr = std::min(kMR, mc - ir);
+                            const float* a_panel = packed_a.get() + (ir / kMR) * kc * kMR;
+                            float* c_block = C + (ic + ir) * N + (jc + jr);
+
+                            if (mr == kMR && nr == kNR) {
+                                micro_kernel_6x16(kc, a_panel, b_panel, c_block, N);
+                            } else {
+                                micro_kernel_edge(kc, a_panel, b_panel, c_block, N, mr, nr);
+                            }
                         }
                     }
                 }

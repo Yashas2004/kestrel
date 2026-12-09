@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "kestrel/tensor.hpp"
+#include "kestrel/threading.hpp"
 
 using kestrel::Tensor;
 using Shape = Tensor::Shape;
@@ -149,6 +150,71 @@ TEST(Ops, MatmulImplementationsMatchNaive) {
             }
         }
     }
+}
+
+// Restores the thread count when a test ends, even if an assertion fails.
+class ThreadCountGuard {
+   public:
+    ThreadCountGuard() : saved_(kestrel::get_num_threads()) {}
+    ~ThreadCountGuard() { kestrel::set_num_threads(saved_); }
+    ThreadCountGuard(const ThreadCountGuard&) = delete;
+    ThreadCountGuard& operator=(const ThreadCountGuard&) = delete;
+
+   private:
+    int saved_;
+};
+
+// Runs matmul with 1, 2, 4 and the maximum number of threads, checking each
+// against matmul_naive (same tolerance and reasoning as above).
+//
+// It also checks that every thread count gives bit-for-bit the same result as
+// one thread. That holds because each element of C is written by exactly one
+// thread per K block, and K blocks are separated by barriers, so the order of
+// operations per element never depends on the thread count. A data race
+// would very likely break this exact match.
+TEST(Ops, MatmulIsCorrectAtAnyThreadCount) {
+    ThreadCountGuard guard;
+    const int max_threads = kestrel::get_num_threads();
+    const int thread_counts[] = {1, 2, 4, max_threads};
+
+    struct Case {
+        std::size_t m;
+        std::size_t k;
+        std::size_t n;
+    };
+    const Case cases[] = {{37, 53, 71}, {513, 257, 129}, {1000, 1000, 1000}};
+    constexpr float kRelTol = 1e-4f;
+
+    unsigned seed = 500;
+    for (const Case& c : cases) {
+        const Tensor a = random_tensor({c.m, c.k}, seed++);
+        const Tensor b = random_tensor({c.k, c.n}, seed++);
+        const Tensor expected = ops::matmul_naive(a, b);
+
+        kestrel::set_num_threads(1);
+        const Tensor single = ops::matmul(a, b);
+
+        for (int threads : thread_counts) {
+            SCOPED_TRACE(std::to_string(threads) + " threads on " + std::to_string(c.m) + "x" +
+                         std::to_string(c.k) + "x" + std::to_string(c.n));
+            kestrel::set_num_threads(threads);
+            const Tensor actual = ops::matmul(a, b);
+            ASSERT_EQ(actual.shape(), (Shape{c.m, c.n}));
+
+            for (std::size_t i = 0; i < expected.numel(); ++i) {
+                const float ref = expected.data()[i];
+                const float tol = kRelTol * std::max(1.0f, std::fabs(ref));
+                ASSERT_NEAR(actual.data()[i], ref, tol) << "element " << i;
+                ASSERT_EQ(actual.data()[i], single.data()[i]) << "element " << i;
+            }
+        }
+    }
+}
+
+TEST(Threading, SetNumThreadsRejectsLessThanOne) {
+    EXPECT_THROW(kestrel::set_num_threads(0), std::invalid_argument);
+    EXPECT_THROW(kestrel::set_num_threads(-3), std::invalid_argument);
+    EXPECT_GE(kestrel::get_num_threads(), 1);
 }
 
 // --- softmax -----------------------------------------------------------------

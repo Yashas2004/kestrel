@@ -7,6 +7,7 @@
 
 #include "kestrel/ops.hpp"
 #include "kestrel/tensor.hpp"
+#include "kestrel/threading.hpp"
 
 using kestrel::Tensor;
 namespace ops = kestrel::ops;
@@ -50,9 +51,26 @@ BENCHMARK(BM_MatmulNaive)->Arg(128)->Arg(256)->Arg(512)->Arg(1024)->Unit(benchma
 void BM_MatmulBlocked(benchmark::State& state) { run_matmul<ops::matmul_blocked>(state); }
 BENCHMARK(BM_MatmulBlocked)->Arg(128)->Arg(256)->Arg(512)->Arg(1024)->Unit(benchmark::kMillisecond);
 
-// ops::matmul: the packed AVX2/FMA micro-kernel in native builds.
-void BM_MatmulPacked(benchmark::State& state) { run_matmul<ops::matmul>(state); }
+// ops::matmul: the packed AVX2/FMA micro-kernel in native builds. Pinned to
+// one thread so it stays comparable with naive/blocked and earlier results.
+void BM_MatmulPacked(benchmark::State& state) {
+    kestrel::set_num_threads(1);
+    run_matmul<ops::matmul>(state);
+}
 BENCHMARK(BM_MatmulPacked)->Arg(128)->Arg(256)->Arg(512)->Arg(1024)->Unit(benchmark::kMillisecond);
+
+// Packed matmul with an explicit thread count: args are {N, threads}.
+// UseRealTime: with several threads, CPU time adds up every thread's time,
+// so only wall-clock time says how long the caller waited.
+void BM_MatmulThreads(benchmark::State& state) {
+    kestrel::set_num_threads(static_cast<int>(state.range(1)));
+    run_matmul<ops::matmul>(state);
+}
+BENCHMARK(BM_MatmulThreads)
+    ->ArgNames({"N", "threads"})
+    ->ArgsProduct({{512, 1024, 2048}, {1, 2, 4, 6, 8, 12, 16}})
+    ->UseRealTime()
+    ->Unit(benchmark::kMillisecond);
 
 void BM_Softmax(benchmark::State& state) {
     const Tensor x = random_tensor({64, 4096}, 3);
