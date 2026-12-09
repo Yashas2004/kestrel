@@ -47,8 +47,12 @@ void run_matmul(benchmark::State& state) {
 void BM_MatmulNaive(benchmark::State& state) { run_matmul<ops::matmul_naive>(state); }
 BENCHMARK(BM_MatmulNaive)->Arg(128)->Arg(256)->Arg(512)->Arg(1024)->Unit(benchmark::kMillisecond);
 
-void BM_Matmul(benchmark::State& state) { run_matmul<ops::matmul>(state); }
-BENCHMARK(BM_Matmul)->Arg(128)->Arg(256)->Arg(512)->Arg(1024)->Unit(benchmark::kMillisecond);
+void BM_MatmulBlocked(benchmark::State& state) { run_matmul<ops::matmul_blocked>(state); }
+BENCHMARK(BM_MatmulBlocked)->Arg(128)->Arg(256)->Arg(512)->Arg(1024)->Unit(benchmark::kMillisecond);
+
+// ops::matmul: the packed AVX2/FMA micro-kernel in native builds.
+void BM_MatmulPacked(benchmark::State& state) { run_matmul<ops::matmul>(state); }
+BENCHMARK(BM_MatmulPacked)->Arg(128)->Arg(256)->Arg(512)->Arg(1024)->Unit(benchmark::kMillisecond);
 
 void BM_Softmax(benchmark::State& state) {
     const Tensor x = random_tensor({64, 4096}, 3);

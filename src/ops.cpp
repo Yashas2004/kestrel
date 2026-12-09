@@ -3,8 +3,16 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
+#include <memory>
+#include <new>
 #include <stdexcept>
 #include <string>
+
+#if defined(__AVX2__) && defined(__FMA__)
+#include <immintrin.h>
+#define KESTREL_HAVE_AVX2_FMA 1
+#endif
 
 namespace kestrel::ops {
 
@@ -99,6 +107,236 @@ void matmul_tile(const float* __restrict__ A, const float* __restrict__ B, float
     }
 }
 
+// Cache-blocked matmul without packing or SIMD intrinsics (see matmul_tile).
+Tensor matmul_blocked_impl(const Tensor& a, const Tensor& b, const MatmulDims& dims) {
+    const std::size_t M = dims.m;
+    const std::size_t K = dims.k;
+    const std::size_t N = dims.n;
+
+    Tensor out(Tensor::Shape{M, N});  // starts at zero, tiles accumulate into it
+
+    // Walk the output in tiles. The last tile in each direction may be
+    // smaller than the block size when a dimension is not a multiple of it;
+    // std::min clamps the tile end to the matrix edge.
+    for (std::size_t i0 = 0; i0 < M; i0 += kBlockM) {
+        const std::size_t i_end = std::min(i0 + kBlockM, M);
+        for (std::size_t k0 = 0; k0 < K; k0 += kBlockK) {
+            const std::size_t k_end = std::min(k0 + kBlockK, K);
+            for (std::size_t j0 = 0; j0 < N; j0 += kBlockN) {
+                const std::size_t j_end = std::min(j0 + kBlockN, N);
+                matmul_tile(a.data(), b.data(), out.data(), K, N, N, i0, i_end, k0, k_end, j0,
+                            j_end);
+            }
+        }
+    }
+    return out;
+}
+
+#if defined(KESTREL_HAVE_AVX2_FMA)
+
+// ---------------------------------------------------------------------------
+// Packed, register-blocked matmul (BLIS / GotoBLAS structure).
+//
+// Micro-kernel size: a 6 x 16 block of C lives in 12 AVX2 registers
+// (6 rows x 2 registers of 8 floats) for the whole K loop. Each step loads
+// 16 floats of B (2 registers), broadcasts 6 floats of A, and does 12 FMAs.
+// That is 8 loads for 12 FMAs instead of 2 loads + 1 store per FMA in the
+// blocked kernel, and 12 accumulators + 2 B registers + 1 A register = 15 of
+// the 16 YMM registers.
+constexpr std::size_t kMR = 6;
+constexpr std::size_t kNR = 16;
+
+// Cache blocking around the micro-kernel (dev machine: L1d 48 KiB, L2 1.25 MiB,
+// L3 20 MiB shared):
+//
+//   kKC = 256: depth of one packed panel. One B micro-panel is KC x NR =
+//              256 x 16 floats = 16 KiB and one A micro-panel is MR x KC =
+//              6 KiB; together they sit in L1 while the micro-kernel streams
+//              through them.
+//   kMC = 72:  rows of A packed at a time (a multiple of MR). The packed A
+//              block is MC x KC = 72 x 256 floats = 72 KiB, which stays in L2
+//              and is reused for every NR-wide column panel of B.
+//   kNC = 4080: columns of B packed at a time (a multiple of NR). The packed B
+//              block is KC x NC = 256 x 4080 floats ~= 4 MiB, which stays in
+//              L3 and is reused for every MC-row block of A.
+constexpr std::size_t kMC = 72;
+constexpr std::size_t kKC = 256;
+constexpr std::size_t kNC = 4080;
+static_assert(kMC % kMR == 0, "kMC must be a multiple of kMR");
+static_assert(kNC % kNR == 0, "kNC must be a multiple of kNR");
+
+std::size_t round_up(std::size_t value, std::size_t multiple) {
+    return (value + multiple - 1) / multiple * multiple;
+}
+
+// A float buffer aligned to 64 bytes (one cache line, and enough for
+// aligned 32-byte AVX loads). Freed automatically when it goes out of scope.
+class AlignedBuffer {
+   public:
+    explicit AlignedBuffer(std::size_t count) {
+        // std::aligned_alloc needs the byte size to be a multiple of the alignment.
+        const std::size_t bytes = round_up(count * sizeof(float), kAlignment);
+        void* raw = std::aligned_alloc(kAlignment, bytes);
+        if (raw == nullptr) {
+            throw std::bad_alloc();
+        }
+        ptr_.reset(static_cast<float*>(raw));
+    }
+
+    float* get() { return ptr_.get(); }
+
+   private:
+    static constexpr std::size_t kAlignment = 64;
+
+    struct FreeDeleter {
+        void operator()(float* p) const { std::free(p); }
+    };
+    std::unique_ptr<float, FreeDeleter> ptr_;
+};
+
+// Copies the kc x nc block of B starting at `b` (row length ldb) into
+// NR-wide column panels. Panel p holds columns [p*NR, p*NR + NR), stored
+// row by row: for each of the kc rows, NR consecutive floats. Columns past
+// nc are filled with zero so the micro-kernel can always read a full panel.
+void pack_b(const float* b, std::size_t ldb, std::size_t kc, std::size_t nc, float* dst) {
+    for (std::size_t j0 = 0; j0 < nc; j0 += kNR) {
+        const std::size_t width = std::min(kNR, nc - j0);
+        for (std::size_t p = 0; p < kc; ++p) {
+            const float* src_row = b + p * ldb + j0;
+            for (std::size_t j = 0; j < width; ++j) {
+                dst[j] = src_row[j];
+            }
+            for (std::size_t j = width; j < kNR; ++j) {
+                dst[j] = 0.0f;
+            }
+            dst += kNR;
+        }
+    }
+}
+
+// Copies the mc x kc block of A starting at `a` (row length lda) into
+// MR-tall row panels. Panel p holds rows [p*MR, p*MR + MR), stored column by
+// column: for each of the kc columns, MR consecutive floats (one per row).
+// Rows past mc are filled with zero.
+void pack_a(const float* a, std::size_t lda, std::size_t mc, std::size_t kc, float* dst) {
+    for (std::size_t i0 = 0; i0 < mc; i0 += kMR) {
+        const std::size_t height = std::min(kMR, mc - i0);
+        for (std::size_t p = 0; p < kc; ++p) {
+            for (std::size_t i = 0; i < height; ++i) {
+                dst[i] = a[(i0 + i) * lda + p];
+            }
+            for (std::size_t i = height; i < kMR; ++i) {
+                dst[i] = 0.0f;
+            }
+            dst += kMR;
+        }
+    }
+}
+
+// C[0:6, 0:16] += A_panel (6 x kc) * B_panel (kc x 16).
+// a: packed A micro-panel, b: packed B micro-panel (64-byte aligned),
+// c: top-left of the C block, ldc: row length of C.
+// C is loaded once before the K loop and stored once after it.
+void micro_kernel_6x16(std::size_t kc, const float* __restrict__ a, const float* __restrict__ b,
+                       float* __restrict__ c, std::size_t ldc) {
+    __m256 acc[kMR][2];
+    for (std::size_t i = 0; i < kMR; ++i) {
+        acc[i][0] = _mm256_loadu_ps(c + i * ldc);
+        acc[i][1] = _mm256_loadu_ps(c + i * ldc + 8);
+    }
+
+    for (std::size_t p = 0; p < kc; ++p) {
+        const __m256 b_lo = _mm256_load_ps(b + p * kNR);
+        const __m256 b_hi = _mm256_load_ps(b + p * kNR + 8);
+        for (std::size_t i = 0; i < kMR; ++i) {
+            const __m256 a_i = _mm256_broadcast_ss(a + p * kMR + i);
+            acc[i][0] = _mm256_fmadd_ps(a_i, b_lo, acc[i][0]);
+            acc[i][1] = _mm256_fmadd_ps(a_i, b_hi, acc[i][1]);
+        }
+    }
+
+    for (std::size_t i = 0; i < kMR; ++i) {
+        _mm256_storeu_ps(c + i * ldc, acc[i][0]);
+        _mm256_storeu_ps(c + i * ldc + 8, acc[i][1]);
+    }
+}
+
+// Edge version: the C block is only mr x nr (mr <= 6, nr <= 16). Copies the
+// valid part of C into a full 6 x 16 scratch block, runs the normal kernel on
+// it, and copies the valid part back. The packed panels are zero-padded, so
+// the extra rows and columns just compute zeros that are thrown away.
+void micro_kernel_edge(std::size_t kc, const float* a, const float* b, float* c, std::size_t ldc,
+                       std::size_t mr, std::size_t nr) {
+    alignas(64) float scratch[kMR * kNR] = {};
+    for (std::size_t i = 0; i < mr; ++i) {
+        for (std::size_t j = 0; j < nr; ++j) {
+            scratch[i * kNR + j] = c[i * ldc + j];
+        }
+    }
+
+    micro_kernel_6x16(kc, a, b, scratch, kNR);
+
+    for (std::size_t i = 0; i < mr; ++i) {
+        for (std::size_t j = 0; j < nr; ++j) {
+            c[i * ldc + j] = scratch[i * kNR + j];
+        }
+    }
+}
+
+Tensor matmul_packed_impl(const Tensor& a, const Tensor& b, const MatmulDims& dims) {
+    const std::size_t M = dims.m;
+    const std::size_t K = dims.k;
+    const std::size_t N = dims.n;
+
+    Tensor out(Tensor::Shape{M, N});  // starts at zero; every pc block accumulates into it
+    if (M == 0 || N == 0 || K == 0) {
+        return out;
+    }
+
+    const float* A = a.data();
+    const float* B = b.data();
+    float* C = out.data();
+
+    // Packing buffers, sized for the largest block this call will need.
+    const std::size_t kc_max = std::min(kKC, K);
+    AlignedBuffer packed_a(round_up(std::min(kMC, M), kMR) * kc_max);
+    AlignedBuffer packed_b(kc_max * round_up(std::min(kNC, N), kNR));
+
+    for (std::size_t jc = 0; jc < N; jc += kNC) {
+        const std::size_t nc = std::min(kNC, N - jc);
+
+        for (std::size_t pc = 0; pc < K; pc += kKC) {
+            const std::size_t kc = std::min(kKC, K - pc);
+            pack_b(B + pc * N + jc, N, kc, nc, packed_b.get());
+
+            for (std::size_t ic = 0; ic < M; ic += kMC) {
+                const std::size_t mc = std::min(kMC, M - ic);
+                pack_a(A + ic * K + pc, K, mc, kc, packed_a.get());
+
+                for (std::size_t jr = 0; jr < nc; jr += kNR) {
+                    const std::size_t nr = std::min(kNR, nc - jr);
+                    const float* b_panel = packed_b.get() + (jr / kNR) * kc * kNR;
+
+                    for (std::size_t ir = 0; ir < mc; ir += kMR) {
+                        const std::size_t mr = std::min(kMR, mc - ir);
+                        const float* a_panel = packed_a.get() + (ir / kMR) * kc * kMR;
+                        float* c_block = C + (ic + ir) * N + (jc + jr);
+
+                        if (mr == kMR && nr == kNR) {
+                            micro_kernel_6x16(kc, a_panel, b_panel, c_block, N);
+                        } else {
+                            micro_kernel_edge(kc, a_panel, b_panel, c_block, N, mr, nr);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+#endif  // KESTREL_HAVE_AVX2_FMA
+
 }  // namespace
 
 Tensor add(const Tensor& a, const Tensor& b) {
@@ -152,29 +390,20 @@ Tensor matmul_naive(const Tensor& a, const Tensor& b) {
     return out;
 }
 
+Tensor matmul_blocked(const Tensor& a, const Tensor& b) {
+    const MatmulDims dims = check_matmul_shapes("matmul_blocked", a, b);
+    return matmul_blocked_impl(a, b, dims);
+}
+
 Tensor matmul(const Tensor& a, const Tensor& b) {
     const MatmulDims dims = check_matmul_shapes("matmul", a, b);
-    const std::size_t M = dims.m;
-    const std::size_t K = dims.k;
-    const std::size_t N = dims.n;
-
-    Tensor out(Tensor::Shape{M, N});  // starts at zero, tiles accumulate into it
-
-    // Walk the output in tiles. The last tile in each direction may be
-    // smaller than the block size when a dimension is not a multiple of it;
-    // std::min clamps the tile end to the matrix edge.
-    for (std::size_t i0 = 0; i0 < M; i0 += kBlockM) {
-        const std::size_t i_end = std::min(i0 + kBlockM, M);
-        for (std::size_t k0 = 0; k0 < K; k0 += kBlockK) {
-            const std::size_t k_end = std::min(k0 + kBlockK, K);
-            for (std::size_t j0 = 0; j0 < N; j0 += kBlockN) {
-                const std::size_t j_end = std::min(j0 + kBlockN, N);
-                matmul_tile(a.data(), b.data(), out.data(), K, N, N, i0, i_end, k0, k_end, j0,
-                            j_end);
-            }
-        }
-    }
-    return out;
+#if defined(KESTREL_HAVE_AVX2_FMA)
+    return matmul_packed_impl(a, b, dims);
+#else
+    // Built without AVX2/FMA (e.g. a Debug build without -march=native):
+    // fall back to the portable cache-blocked version.
+    return matmul_blocked_impl(a, b, dims);
+#endif
 }
 
 Tensor softmax(const Tensor& x) {

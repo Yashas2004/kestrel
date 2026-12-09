@@ -1,0 +1,73 @@
+CPU: 13th Gen Intel(R) Core(TM) i5-13450HX
+Build: Release (-O3 -DNDEBUG -march=native), KESTREL_SANITIZE=OFF, c++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+Packed: MR=6 NR=16 MC=72 KC=256 NC=4080 | Blocked: 64x256x64
+Command: ./build-release/bench/kestrel_bench --benchmark_repetitions=5 --benchmark_report_aggregates_only=true
+
+2026-12-09T14:58:56+00:00
+Running ./build-release/bench/kestrel_bench
+Run on (16 X 2611.2 MHz CPU s)
+CPU Caches:
+  L1 Data 48 KiB (x8)
+  L1 Instruction 32 KiB (x8)
+  L2 Unified 1280 KiB (x8)
+  L3 Unified 20480 KiB (x1)
+Load Average: 0.42, 0.24, 0.25
+---------------------------------------------------------------------------------------
+Benchmark                             Time             CPU   Iterations UserCounters...
+---------------------------------------------------------------------------------------
+BM_MatmulNaive/128_mean           0.115 ms        0.126 ms            5 FLOPS=33.3901G/s
+BM_MatmulNaive/128_median         0.113 ms        0.123 ms            5 FLOPS=34.133G/s
+BM_MatmulNaive/128_stddev         0.007 ms        0.007 ms            5 FLOPS=1.8625G/s
+BM_MatmulNaive/128_cv              5.66 %          5.66 %             5 FLOPS=5.58%
+BM_MatmulNaive/256_mean            1.06 ms         1.15 ms            5 FLOPS=29.0641G/s
+BM_MatmulNaive/256_median          1.06 ms         1.16 ms            5 FLOPS=29.0207G/s
+BM_MatmulNaive/256_stddev         0.010 ms        0.011 ms            5 FLOPS=275.082M/s
+BM_MatmulNaive/256_cv              0.95 %          0.95 %             5 FLOPS=0.95%
+BM_MatmulNaive/512_mean            8.75 ms         9.49 ms            5 FLOPS=28.2925G/s
+BM_MatmulNaive/512_median          8.76 ms         9.47 ms            5 FLOPS=28.3544G/s
+BM_MatmulNaive/512_stddev         0.084 ms        0.131 ms            5 FLOPS=389.746M/s
+BM_MatmulNaive/512_cv              0.96 %          1.38 %             5 FLOPS=1.38%
+BM_MatmulNaive/1024_mean           85.0 ms         91.8 ms            5 FLOPS=23.4003G/s
+BM_MatmulNaive/1024_median         84.9 ms         91.7 ms            5 FLOPS=23.4221G/s
+BM_MatmulNaive/1024_stddev        0.835 ms        0.902 ms            5 FLOPS=228.478M/s
+BM_MatmulNaive/1024_cv             0.98 %          0.98 %             5 FLOPS=0.98%
+BM_MatmulBlocked/128_mean         0.112 ms        0.115 ms            5 FLOPS=36.4496G/s
+BM_MatmulBlocked/128_median       0.114 ms        0.114 ms            5 FLOPS=36.7566G/s
+BM_MatmulBlocked/128_stddev       0.005 ms        0.002 ms            5 FLOPS=504.328M/s
+BM_MatmulBlocked/128_cv            4.15 %          1.39 %             5 FLOPS=1.38%
+BM_MatmulBlocked/256_mean         0.843 ms        0.919 ms            5 FLOPS=36.502G/s
+BM_MatmulBlocked/256_median       0.840 ms        0.917 ms            5 FLOPS=36.6032G/s
+BM_MatmulBlocked/256_stddev       0.007 ms        0.007 ms            5 FLOPS=285.454M/s
+BM_MatmulBlocked/256_cv            0.79 %          0.79 %             5 FLOPS=0.78%
+BM_MatmulBlocked/512_mean          7.37 ms         8.04 ms            5 FLOPS=33.3904G/s
+BM_MatmulBlocked/512_median        7.37 ms         8.04 ms            5 FLOPS=33.3805G/s
+BM_MatmulBlocked/512_stddev       0.017 ms        0.018 ms            5 FLOPS=76.6185M/s
+BM_MatmulBlocked/512_cv            0.23 %          0.23 %             5 FLOPS=0.23%
+BM_MatmulBlocked/1024_mean         72.9 ms         79.5 ms            5 FLOPS=27.0144G/s
+BM_MatmulBlocked/1024_median       72.7 ms         79.4 ms            5 FLOPS=27.0618G/s
+BM_MatmulBlocked/1024_stddev      0.537 ms        0.586 ms            5 FLOPS=199.616M/s
+BM_MatmulBlocked/1024_cv           0.74 %          0.74 %             5 FLOPS=0.74%
+BM_MatmulPacked/128_mean          0.037 ms        0.040 ms            5 FLOPS=105.231G/s
+BM_MatmulPacked/128_median        0.036 ms        0.040 ms            5 FLOPS=105.348G/s
+BM_MatmulPacked/128_stddev        0.000 ms        0.000 ms            5 FLOPS=241.021M/s
+BM_MatmulPacked/128_cv             0.23 %          0.23 %             5 FLOPS=0.23%
+BM_MatmulPacked/256_mean          0.258 ms        0.282 ms            5 FLOPS=119.084G/s
+BM_MatmulPacked/256_median        0.258 ms        0.281 ms            5 FLOPS=119.256G/s
+BM_MatmulPacked/256_stddev        0.001 ms        0.001 ms            5 FLOPS=420.25M/s
+BM_MatmulPacked/256_cv             0.35 %          0.35 %             5 FLOPS=0.35%
+BM_MatmulPacked/512_mean           2.00 ms         2.18 ms            5 FLOPS=123.3G/s
+BM_MatmulPacked/512_median         1.99 ms         2.17 ms            5 FLOPS=123.538G/s
+BM_MatmulPacked/512_stddev        0.027 ms        0.030 ms            5 FLOPS=1.66944G/s
+BM_MatmulPacked/512_cv             1.37 %          1.37 %             5 FLOPS=1.35%
+BM_MatmulPacked/1024_mean          16.1 ms         17.6 ms            5 FLOPS=122.059G/s
+BM_MatmulPacked/1024_median        16.2 ms         17.6 ms            5 FLOPS=121.837G/s
+BM_MatmulPacked/1024_stddev       0.232 ms        0.253 ms            5 FLOPS=1.7586G/s
+BM_MatmulPacked/1024_cv            1.44 %          1.44 %             5 FLOPS=1.44%
+BM_Softmax_mean                     841 us          917 us            5 items_per_second=285.845M/s
+BM_Softmax_median                   837 us          913 us            5 items_per_second=287.009M/s
+BM_Softmax_stddev                  7.31 us         7.98 us            5 items_per_second=2.46923M/s
+BM_Softmax_cv                      0.87 %          0.87 %             5 items_per_second=0.86%
+BM_Rmsnorm_mean                     155 us          169 us            5 items_per_second=1.5486G/s
+BM_Rmsnorm_median                   155 us          169 us            5 items_per_second=1.54858G/s
+BM_Rmsnorm_stddev                 0.559 us        0.610 us            5 items_per_second=5.57154M/s
+BM_Rmsnorm_cv                      0.36 %          0.36 %             5 items_per_second=0.36%

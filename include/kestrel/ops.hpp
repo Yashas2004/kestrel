@@ -14,8 +14,13 @@ Tensor add(const Tensor& a, const Tensor& b);
 Tensor mul(const Tensor& a, const Tensor& b);
 
 // Matrix product of 2D tensors: [M, K] x [K, N] -> [M, N].
-// Cache-blocked implementation; this is the one to use.
+// This is the one to use. With AVX2 + FMA available at compile time it runs a
+// packed 6x16 register-blocked micro-kernel; otherwise it uses matmul_blocked.
 Tensor matmul(const Tensor& a, const Tensor& b);
+
+// Cache-blocked matmul with a plain C++ inner loop (no packing, no intrinsics).
+// The portable fallback for matmul, and a benchmark comparison point.
+Tensor matmul_blocked(const Tensor& a, const Tensor& b);
 
 // Same result as matmul, computed with a simple triple loop. Slow, but easy
 // to verify by eye, so tests use it as the reference for matmul.

@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <random>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "kestrel/tensor.hpp"
@@ -66,6 +67,7 @@ TEST(Ops, MatmulTwoByThreeTimesThreeByTwo) {
     EXPECT_EQ(c.shape(), (Shape{2, 2}));
     expect_all_near(c, {58, 64, 139, 154});
     expect_all_near(ops::matmul_naive(a, b), {58, 64, 139, 154});
+    expect_all_near(ops::matmul_blocked(a, b), {58, 64, 139, 154});
 }
 
 TEST(Ops, MatmulByIdentityReturnsInput) {
@@ -80,6 +82,7 @@ TEST(Ops, MatmulRejectsBadShapes) {
     EXPECT_THROW(ops::matmul(a, b), std::invalid_argument);
     EXPECT_THROW(ops::matmul(Tensor(Shape{3}), Tensor(Shape{3, 1})), std::invalid_argument);
     EXPECT_THROW(ops::matmul_naive(a, b), std::invalid_argument);
+    EXPECT_THROW(ops::matmul_blocked(a, b), std::invalid_argument);
 }
 
 Tensor random_tensor(const Shape& shape, unsigned seed) {
@@ -92,46 +95,58 @@ Tensor random_tensor(const Shape& shape, unsigned seed) {
     return t;
 }
 
-// Compares the blocked matmul against matmul_naive on shapes that are not
-// multiples of the block sizes (64 x 256 x 64), so partial edge tiles in
-// every direction get exercised, plus 1x1x1 and an exact 64x64x64 tile.
+// Compares every matmul implementation against matmul_naive. The shapes
+// cover 1x1x1, exactly one 6x16 micro-tile (6x16x1), one past it in every
+// direction (7x17x3), exact and ragged 64-blocks, and shapes larger than the
+// packing blocks (MC=72, KC=256) so several pack/edge paths run per call.
 //
-// Why a tolerance instead of exact equality: float addition is not
-// associative, so (a + b) + c can differ from a + (b + c) in the last bit.
-// Any kernel that sums the K products in a different order or fuses
-// multiply-adds (FMA) gives slightly different results, and optimized
-// kernels do exactly that. The current blocked kernel happens to keep the
-// same k order per element, but the test must not depend on that.
+// Why a tolerance instead of exact equality: float arithmetic rounds after
+// every operation, so results depend on how the sum is formed. The AVX2
+// matmul uses fused multiply-add (FMA), which rounds a*b+c once instead of
+// twice, so its results differ from matmul_naive in the last bits even
+// though both add the K products in the same k order. Future kernels may
+// also split or reorder the sum. Each of those is correct, just rounded
+// differently.
 //
 // The tolerance is relative to the result's size, with a floor of 1 so
 // values near zero (where the K terms cancelled out) are compared on an
 // absolute scale instead of demanding tiny relative error. 1e-4 is far
 // above float rounding for K <= 300 but far below the error from a missed
 // or doubled term (each term is up to 1 in size).
-TEST(Ops, MatmulMatchesNaiveOnAwkwardShapes) {
+TEST(Ops, MatmulImplementationsMatchNaive) {
     struct Case {
         std::size_t m;
         std::size_t k;
         std::size_t n;
     };
-    const Case cases[] = {{1, 1, 1}, {37, 53, 71}, {64, 64, 64}, {65, 129, 33}, {200, 300, 150}};
+    const Case cases[] = {{1, 1, 1},    {6, 1, 16},    {7, 3, 17},      {37, 53, 71},
+                          {64, 64, 64}, {65, 129, 33}, {200, 300, 150}, {513, 257, 129}};
+
+    struct Impl {
+        const char* name;
+        Tensor (*fn)(const Tensor&, const Tensor&);
+    };
+    const Impl impls[] = {{"matmul", ops::matmul}, {"matmul_blocked", ops::matmul_blocked}};
+
     constexpr float kRelTol = 1e-4f;
 
     unsigned seed = 100;
     for (const Case& c : cases) {
-        SCOPED_TRACE("shape " + std::to_string(c.m) + "x" + std::to_string(c.k) + "x" +
-                     std::to_string(c.n));
         const Tensor a = random_tensor({c.m, c.k}, seed++);
         const Tensor b = random_tensor({c.k, c.n}, seed++);
-
         const Tensor expected = ops::matmul_naive(a, b);
-        const Tensor actual = ops::matmul(a, b);
-        ASSERT_EQ(actual.shape(), (Shape{c.m, c.n}));
 
-        for (std::size_t i = 0; i < expected.numel(); ++i) {
-            const float ref = expected.data()[i];
-            const float tol = kRelTol * std::max(1.0f, std::fabs(ref));
-            ASSERT_NEAR(actual.data()[i], ref, tol) << "element " << i;
+        for (const Impl& impl : impls) {
+            SCOPED_TRACE(std::string(impl.name) + " on " + std::to_string(c.m) + "x" +
+                         std::to_string(c.k) + "x" + std::to_string(c.n));
+            const Tensor actual = impl.fn(a, b);
+            ASSERT_EQ(actual.shape(), (Shape{c.m, c.n}));
+
+            for (std::size_t i = 0; i < expected.numel(); ++i) {
+                const float ref = expected.data()[i];
+                const float tol = kRelTol * std::max(1.0f, std::fabs(ref));
+                ASSERT_NEAR(actual.data()[i], ref, tol) << "element " << i;
+            }
         }
     }
 }
