@@ -1,0 +1,29 @@
+#pragma once
+
+#include "kestrel/tensor.hpp"
+
+// Core tensor operations used by transformer inference.
+// Every function takes its inputs by const reference and returns a new Tensor.
+// Shape problems throw std::invalid_argument with a message describing them.
+namespace kestrel::ops {
+
+// Elementwise a + b. Shapes must match exactly (no broadcasting).
+Tensor add(const Tensor& a, const Tensor& b);
+
+// Elementwise a * b. Shapes must match exactly (no broadcasting).
+Tensor mul(const Tensor& a, const Tensor& b);
+
+// Matrix product of 2D tensors: [M, K] x [K, N] -> [M, N].
+Tensor matmul(const Tensor& a, const Tensor& b);
+
+// Softmax over the last dimension of a 2D tensor (each row sums to 1).
+Tensor softmax(const Tensor& x);
+
+// RMS normalization of each row of x ([rows, dim]), scaled by weight ([dim]):
+//   out[r][i] = x[r][i] / sqrt(mean(x[r]^2) + eps) * weight[i]
+Tensor rmsnorm(const Tensor& x, const Tensor& weight, float eps = 1e-5f);
+
+// Elementwise SiLU (a.k.a. swish): x * sigmoid(x).
+Tensor silu(const Tensor& x);
+
+}  // namespace kestrel::ops
