@@ -117,14 +117,16 @@ Tensor softmax(const Tensor& x) {
             }
         }
 
-        float sum = 0.0f;
+        // Accumulate in double: adding thousands of floats one at a time
+        // loses precision as the running total grows.
+        double sum = 0.0;
         for (std::size_t c = 0; c < cols; ++c) {
             out_row[c] = std::exp(in_row[c] - row_max);
-            sum += out_row[c];
+            sum += static_cast<double>(out_row[c]);
         }
 
         for (std::size_t c = 0; c < cols; ++c) {
-            out_row[c] /= sum;
+            out_row[c] = static_cast<float>(static_cast<double>(out_row[c]) / sum);
         }
     }
     return out;
@@ -146,12 +148,15 @@ Tensor rmsnorm(const Tensor& x, const Tensor& weight, float eps) {
         const float* in_row = x.data() + r * dim;
         float* out_row = out.data() + r * dim;
 
-        float sum_squares = 0.0f;
+        // Accumulate in double for the same reason as softmax.
+        double sum_squares = 0.0;
         for (std::size_t i = 0; i < dim; ++i) {
-            sum_squares += in_row[i] * in_row[i];
+            const double v = static_cast<double>(in_row[i]);
+            sum_squares += v * v;
         }
-        const float mean_square = sum_squares / static_cast<float>(dim);
-        const float inv_rms = 1.0f / std::sqrt(mean_square + eps);
+        const double mean_square = sum_squares / static_cast<double>(dim);
+        const float inv_rms =
+            static_cast<float>(1.0 / std::sqrt(mean_square + static_cast<double>(eps)));
 
         for (std::size_t i = 0; i < dim; ++i) {
             out_row[i] = in_row[i] * inv_rms * weight.data()[i];
