@@ -18,6 +18,11 @@ float fp16_to_fp32(std::uint16_t bits);
 std::uint16_t fp32_to_fp16_portable(float value);
 float fp16_to_fp32_portable(std::uint16_t bits);
 
+// Row versions of fp32_to_fp16 / fp16_to_fp32 for n values, 8 at a time with
+// F16C when available. Results are identical to the one-value functions.
+void fp32_to_fp16_row(const float* x, std::uint16_t* y, std::size_t n);
+void fp16_to_fp32_row(const std::uint16_t* x, float* y, std::size_t n);
+
 // A Q8_0 block: 32 values stored as int8 q[i] with one fp16 scale d, so
 // value[i] = d * q[i]. 34 bytes, the same layout as ggml's block_q8_0.
 constexpr std::size_t kQ8_0BlockValues = 32;

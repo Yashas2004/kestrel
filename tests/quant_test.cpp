@@ -122,6 +122,38 @@ TEST(Fp16, PortableMatchesDefaultOnRoundingCases) {
     }
 }
 
+// The row conversions (8 at a time with F16C, then a scalar tail) give the
+// one-value results for every half, and for floats around every rounding
+// boundary; the odd length exercises the tail.
+TEST(Fp16, RowConversionsMatchOneValueConversions) {
+    std::vector<std::uint16_t> halves(0x10000 + 3);
+    for (std::size_t i = 0; i < halves.size(); ++i) {
+        halves[i] = static_cast<std::uint16_t>(i);
+    }
+    std::vector<float> floats(halves.size());
+    kestrel::fp16_to_fp32_row(halves.data(), floats.data(), halves.size());
+    for (std::size_t i = 0; i < halves.size(); ++i) {
+        ASSERT_EQ(bits_of(floats[i]), bits_of(kestrel::fp16_to_fp32(halves[i]))) << "half " << i;
+    }
+
+    std::vector<float> values;
+    const std::uint32_t low_bits[] = {0x0000, 0x0001, 0x0FFF, 0x1000, 0x1001, 0x1FFF};
+    for (std::uint32_t high = 0; high < (1u << 19); high += 7) {
+        for (std::uint32_t low : low_bits) {
+            const float value = float_of((high << 13) | low);
+            if (!std::isnan(value)) {
+                values.push_back(value);
+            }
+        }
+    }
+    values.push_back(1.5f);  // make the length not a multiple of 8
+    std::vector<std::uint16_t> rounded(values.size());
+    kestrel::fp32_to_fp16_row(values.data(), rounded.data(), values.size());
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        ASSERT_EQ(rounded[i], kestrel::fp32_to_fp16(values[i])) << "float bits " << bits_of(values[i]);
+    }
+}
+
 TEST(QuantizeQ8_0, ScaleAndTiesToEven) {
     // amax = 127 gives d = 1 and a multiplier of exactly 1, so x * 127 / amax
     // is x itself and the halfway values show the rounding mode: ties go to

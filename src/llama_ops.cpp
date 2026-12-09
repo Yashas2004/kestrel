@@ -2,9 +2,12 @@
 
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#include "kestrel/quant.hpp"
 
 namespace kestrel::ops {
 
@@ -65,14 +68,31 @@ void rope(Tensor& x, std::size_t pos, std::size_t head_dim, float theta) {
 
 // --- KV cache ------------------------------------------------------------------
 
+const char* kv_type_name(KVType type) {
+    return type == KVType::F16 ? "f16" : "f32";
+}
+
 KVCache::KVCache(std::size_t n_layers, std::size_t max_seq_len, std::size_t n_kv_heads,
-                 std::size_t head_dim)
+                 std::size_t head_dim, KVType type)
     : n_layers_(n_layers),
       max_seq_len_(max_seq_len),
       n_kv_heads_(n_kv_heads),
       head_dim_(head_dim),
-      keys_(n_layers * max_seq_len * n_kv_heads * head_dim, 0.0f),
-      values_(n_layers * max_seq_len * n_kv_heads * head_dim, 0.0f) {}
+      type_(type) {
+    const std::size_t n = n_layers * max_seq_len * n_kv_heads * head_dim;
+    if (type == KVType::F16) {
+        keys_f16_.assign(n, 0);  // 0x0000 is +0.0
+        values_f16_.assign(n, 0);
+    } else {
+        keys_.assign(n, 0.0f);
+        values_.assign(n, 0.0f);
+    }
+}
+
+std::size_t KVCache::bytes() const {
+    return keys_.size() * sizeof(float) + values_.size() * sizeof(float) +
+           keys_f16_.size() * sizeof(std::uint16_t) + values_f16_.size() * sizeof(std::uint16_t);
+}
 
 std::size_t KVCache::offset(std::size_t layer, std::size_t pos) const {
     if (layer >= n_layers_) {
@@ -87,6 +107,13 @@ std::size_t KVCache::offset(std::size_t layer, std::size_t pos) const {
     return (layer * max_seq_len_ + pos) * token_size;
 }
 
+void KVCache::require(KVType type, const char* caller) const {
+    if (type_ != type) {
+        throw std::logic_error(std::string("KVCache::") + caller + " needs an " +
+                               kv_type_name(type) + " cache, this one is " + kv_type_name(type_));
+    }
+}
+
 void KVCache::write(std::size_t layer, std::size_t pos, const Tensor& k, const Tensor& v) {
     const Tensor::Shape expected{n_kv_heads_, head_dim_};
     if (k.shape() != expected || v.shape() != expected) {
@@ -95,6 +122,11 @@ void KVCache::write(std::size_t layer, std::size_t pos, const Tensor& k, const T
                                     shape_to_string(v.shape()));
     }
     const std::size_t start = offset(layer, pos);
+    if (type_ == KVType::F16) {
+        fp32_to_fp16_row(k.data(), keys_f16_.data() + start, k.numel());
+        fp32_to_fp16_row(v.data(), values_f16_.data() + start, v.numel());
+        return;
+    }
     for (std::size_t i = 0; i < k.numel(); ++i) {
         keys_[start + i] = k.data()[i];
         values_[start + i] = v.data()[i];
@@ -102,31 +134,47 @@ void KVCache::write(std::size_t layer, std::size_t pos, const Tensor& k, const T
 }
 
 const float* KVCache::key_at(std::size_t layer, std::size_t pos) const {
+    require(KVType::F32, "key_at");
     return keys_.data() + offset(layer, pos);
 }
 
 const float* KVCache::value_at(std::size_t layer, std::size_t pos) const {
+    require(KVType::F32, "value_at");
     return values_.data() + offset(layer, pos);
 }
 
-Tensor KVCache::read_keys(std::size_t layer, std::size_t pos) const {
+const std::uint16_t* KVCache::key_at_f16(std::size_t layer, std::size_t pos) const {
+    require(KVType::F16, "key_at_f16");
+    return keys_f16_.data() + offset(layer, pos);
+}
+
+const std::uint16_t* KVCache::value_at_f16(std::size_t layer, std::size_t pos) const {
+    require(KVType::F16, "value_at_f16");
+    return values_f16_.data() + offset(layer, pos);
+}
+
+Tensor KVCache::read(bool keys, std::size_t layer, std::size_t pos) const {
     const std::size_t start = offset(layer, 0);
     offset(layer, pos);  // bounds check for pos
     Tensor out(Tensor::Shape{pos + 1, n_kv_heads_, head_dim_});
-    for (std::size_t i = 0; i < out.numel(); ++i) {
-        out.data()[i] = keys_[start + i];
+    if (type_ == KVType::F16) {
+        const std::vector<std::uint16_t>& src = keys ? keys_f16_ : values_f16_;
+        fp16_to_fp32_row(src.data() + start, out.data(), out.numel());
+    } else {
+        const std::vector<float>& src = keys ? keys_ : values_;
+        for (std::size_t i = 0; i < out.numel(); ++i) {
+            out.data()[i] = src[start + i];
+        }
     }
     return out;
 }
 
+Tensor KVCache::read_keys(std::size_t layer, std::size_t pos) const {
+    return read(true, layer, pos);
+}
+
 Tensor KVCache::read_values(std::size_t layer, std::size_t pos) const {
-    const std::size_t start = offset(layer, 0);
-    offset(layer, pos);  // bounds check for pos
-    Tensor out(Tensor::Shape{pos + 1, n_kv_heads_, head_dim_});
-    for (std::size_t i = 0; i < out.numel(); ++i) {
-        out.data()[i] = values_[start + i];
-    }
-    return out;
+    return read(false, layer, pos);
 }
 
 // --- Attention -----------------------------------------------------------------
@@ -153,6 +201,9 @@ void attention(const Tensor& q, const KVCache& cache, std::size_t layer, std::si
         throw std::invalid_argument("attention: out must be " +
                                     shape_to_string(Tensor::Shape{n_heads, head_dim}) + ", got " +
                                     shape_to_string(out.shape()));
+    }
+    if (cache.type() != KVType::F32) {
+        throw std::invalid_argument("attention: only an f32 KV cache is supported");
     }
     cache.key_at(layer, pos);  // bounds check for layer and pos before going parallel
 

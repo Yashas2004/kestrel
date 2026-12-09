@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <complex>
+#include <cstdint>
 #include <cstddef>
 #include <random>
 #include <stdexcept>
@@ -12,6 +13,7 @@
 #include <vector>
 
 #include "kestrel/ops.hpp"
+#include "kestrel/quant.hpp"
 #include "kestrel/tensor.hpp"
 #include "kestrel/threading.hpp"
 
@@ -237,6 +239,62 @@ TEST(KVCache, RejectsBadIndicesAndShapes) {
     EXPECT_THROW(cache.write(0, 0, Tensor(Shape{2, 2}), kv), std::invalid_argument);
     EXPECT_THROW(cache.key_at(0, 3), std::out_of_range);
     EXPECT_THROW(cache.read_values(5, 0), std::out_of_range);
+}
+
+TEST(KVCache, F16StoresHalfBitsAndHalvesMemory) {
+    KVCache f32(3, 5, 2, 4);
+    KVCache f16(3, 5, 2, 4, ops::KVType::F16);
+    EXPECT_EQ(f32.type(), ops::KVType::F32);
+    EXPECT_EQ(f16.type(), ops::KVType::F16);
+    EXPECT_EQ(f32.bytes(), 2u * 3 * 5 * 2 * 4 * sizeof(float));
+    EXPECT_EQ(f16.bytes(), f32.bytes() / 2);
+
+    // Exactly representable values come back unchanged; 1 + 2^-12 is halfway
+    // between two halves and rounds to even (1.0); 70000 overflows to inf.
+    const Tensor k(Shape{2, 4}, {1.0f, -2.5f, 0.0f, 65504.0f, 1.0f + 0x1.0p-12f, 0.1f, 70000.0f,
+                                 -0x1.0p-24f});
+    const Tensor v = random_tensor({2, 4}, 12);
+    f16.write(1, 3, k, v);
+
+    const std::uint16_t* k_bits = f16.key_at_f16(1, 3);
+    const std::uint16_t* v_bits = f16.value_at_f16(1, 3);
+    for (std::size_t i = 0; i < 8; ++i) {
+        EXPECT_EQ(k_bits[i], kestrel::fp32_to_fp16(k.data()[i])) << "key " << i;
+        EXPECT_EQ(v_bits[i], kestrel::fp32_to_fp16(v.data()[i])) << "value " << i;
+    }
+    EXPECT_EQ(k_bits[0], 0x3C00);
+    EXPECT_EQ(k_bits[3], 0x7BFF);
+    EXPECT_EQ(k_bits[4], 0x3C00);
+    EXPECT_EQ(k_bits[6], 0x7C00);
+
+    // read_keys / read_values convert back to float; unwritten slots are 0.
+    const Tensor keys = f16.read_keys(1, 3);
+    const Tensor values = f16.read_values(1, 3);
+    EXPECT_EQ(keys.shape(), (Shape{4, 2, 4}));
+    for (std::size_t i = 0; i < 8; ++i) {
+        EXPECT_EQ(keys.data()[3 * 8 + i], kestrel::fp16_to_fp32(k_bits[i])) << "key " << i;
+        EXPECT_EQ(values.data()[3 * 8 + i], kestrel::fp16_to_fp32(v_bits[i])) << "value " << i;
+        EXPECT_EQ(keys.data()[i], 0.0f);
+    }
+    EXPECT_EQ(keys.at({3, 0, 1}), -2.5f);
+    EXPECT_TRUE(std::isinf(keys.at({3, 1, 2})));
+    // Relative rounding error of a normal half is at most 2^-11.
+    for (std::size_t i = 0; i < 8; ++i) {
+        EXPECT_LE(std::fabs(values.data()[3 * 8 + i] - v.data()[i]),
+                  std::fabs(v.data()[i]) * 0x1.0p-11f);
+    }
+}
+
+TEST(KVCache, ViewsOfTheWrongTypeThrow) {
+    const KVCache f32(1, 2, 1, 2);
+    const KVCache f16(1, 2, 1, 2, ops::KVType::F16);
+    EXPECT_THROW(f32.key_at_f16(0, 0), std::logic_error);
+    EXPECT_THROW(f32.value_at_f16(0, 0), std::logic_error);
+    EXPECT_THROW(f16.key_at(0, 0), std::logic_error);
+    EXPECT_THROW(f16.value_at(0, 0), std::logic_error);
+    EXPECT_THROW(f16.key_at_f16(0, 2), std::out_of_range);
+    EXPECT_STREQ(ops::kv_type_name(ops::KVType::F16), "f16");
+    EXPECT_STREQ(ops::kv_type_name(ops::KVType::F32), "f32");
 }
 
 // --- Attention ---------------------------------------------------------------------

@@ -87,6 +87,32 @@ float fp16_to_fp32(std::uint16_t bits) {
 #endif
 }
 
+void fp32_to_fp16_row(const float* x, std::uint16_t* y, std::size_t n) {
+    std::size_t i = 0;
+#if defined(__F16C__) && defined(__AVX__)
+    for (; i + 8 <= n; i += 8) {
+        const __m128i h = _mm256_cvtps_ph(_mm256_loadu_ps(x + i), 0);  // 0: nearest even
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(y + i), h);
+    }
+#endif
+    for (; i < n; ++i) {
+        y[i] = fp32_to_fp16(x[i]);
+    }
+}
+
+void fp16_to_fp32_row(const std::uint16_t* x, float* y, std::size_t n) {
+    std::size_t i = 0;
+#if defined(__F16C__) && defined(__AVX__)
+    for (; i + 8 <= n; i += 8) {
+        const __m128i h = _mm_loadu_si128(reinterpret_cast<const __m128i*>(x + i));
+        _mm256_storeu_ps(y + i, _mm256_cvtph_ps(h));
+    }
+#endif
+    for (; i < n; ++i) {
+        y[i] = fp16_to_fp32(x[i]);
+    }
+}
+
 namespace ops {
 
 namespace {
