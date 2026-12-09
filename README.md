@@ -82,6 +82,66 @@ token, like run.c; `decode` counts only the steps after the prompt, like llama.c
 Other tools: `build-release/gguf_dump FILE [--all]` prints a GGUF file's metadata and tensor table;
 `build-release/bench/kestrel_bench` runs the kernel benchmarks.
 
+## How correctness is verified
+
+kestrel is checked against reference implementations, not only against itself. The references
+are built locally by `tools/download_models.sh`; no reference code is part of this repository.
+
+**stories15M vs llama2.c.** For each prompt in [tests/data/stories15M_golden.txt](tests/data/stories15M_golden.txt),
+kestrel's text is byte-identical to Karpathy's `run.c` (greedy, 64 steps) at 1, 6 and 16 threads, and
+the prompt token ids are identical. kestrel's arithmetic is not bit-identical to run.c (FMA,
+several partial sums, double-precision norm sums), so this holds because those last-bit
+differences never change the argmax on these prompts.
+
+**TinyLlama 1.1B Q8_0 vs llama.cpp.** Prompt "Once upon a time", 64 greedy tokens:
+
+- Prompt token ids are identical (`1 9038 2501 263 931`), and so are llama-tokenize's ids for 10
+  more strings: punctuation, digits, newlines, accented and CJK text, an emoji needing byte
+  fallback, an unknown character, leading and double spaces. (Prompt text that spells a special
+  token, such as `</s>`, is not parsed as one, as in run.c; llama.cpp parses it.)
+- Stock `llama-simple` stores its KV cache in F16 (with flash attention). Its output and kestrel's
+  agree for the first 31 generated tokens and then take different sides of a near-tie between
+  " girl" and " person":
+
+  | step 31 | top-1 logit | runner-up | margin |
+  |---|---|---|---|
+  | llama.cpp, F16 KV cache (stock) | girl 17.2488 | person 17.2332 | 0.0156 |
+  | llama.cpp, F32 KV cache | person 17.3264 | girl 17.2324 | 0.0941 |
+  | kestrel (F32 KV cache) | person 17.3259 | girl 17.2841 | 0.0418 |
+
+  With its KV cache switched to F32 (a local patch, never committed), llama.cpp produces exactly
+  kestrel's 64 tokens. Those are the golden tokens in
+  [tests/data/tinyllama_q8_0_golden.txt](tests/data/tinyllama_q8_0_golden.txt). Logits are close
+  but not bit-identical (mean top-1 difference about 0.03): ggml's elementwise ops (SiLU, softmax,
+  RoPE angles) round differently.
+- RoPE was checked in llama.cpp's source rather than assumed: the `llama` architecture uses ggml's
+  normal mode, which rotates adjacent pairs, as kestrel does.
+
+**Q8_0 kernels vs ggml.** Quantization (scale `amax/127` stored as fp16, round half to even) and
+the dot product (the sign trick with `maddubs`, per-block FMA, ggml's lane summation order) follow
+ggml's AVX2 code. A local program linked against llama.cpp's `libggml-cpu` compared them on 2,000
+random rows and 1,999 matvec rows (every row-tail case of the 4-row kernel): 0 bit differences.
+In the repository, tests check the SIMD kernels bit for bit against a plain scalar reference, and
+check that results are identical at every thread count.
+
+**Golden-token tests.** `ctest` runs the stories15M cases at 1 thread and at all threads, and the
+TinyLlama case: tokenizer ids always, and all 64 generated tokens whenever the AVX2 kernels are
+built in (skipped in a plain Debug build, where the scalar fallback would take minutes). Tests
+that need a model skip cleanly when `models/` is empty.
+
+**Build configurations.** All 98 tests pass in four configurations:
+
+| Configuration | Purpose |
+|---|---|
+| Debug + ASan/UBSan | memory and undefined-behaviour errors, scalar fallback paths |
+| Debug + ASan/UBSan + `-march=native` | the AVX2/F16C paths under sanitizers |
+| Release, native | the configuration that is benchmarked |
+| Release, `KESTREL_OPENMP=OFF` | single-threaded build compiles and behaves the same |
+
+Unit tests cover the rest: the GGUF parser (every metadata type, alignment edge cases, every
+truncation of a file throws), shape validation of models, fp16 conversion (every half value, and
+all rounding cases against F16C), and the kernels against naive references.
+
 ## License
 
 MIT, see [LICENSE](LICENSE).
