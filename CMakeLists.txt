@@ -21,3 +21,16 @@ target_link_libraries(kestrel PRIVATE kestrel_warnings)
 # --- Command-line program ------------------------------------------------
 add_executable(kestrel_cli src/main.cpp)
 target_link_libraries(kestrel_cli PRIVATE kestrel kestrel_warnings)
+
+# --- Tests (GoogleTest) --------------------------------------------------
+include(FetchContent)
+FetchContent_Declare(
+    googletest
+    GIT_REPOSITORY https://github.com/google/googletest.git
+    GIT_TAG v1.15.2)
+set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)  # don't install gtest with our project
+FetchContent_MakeAvailable(googletest)
+
+enable_testing()
+include(GoogleTest)
+add_subdirectory(tests)
