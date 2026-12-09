@@ -13,5 +13,8 @@ models/
 *.safetensors
 *.gguf
 
+# reference implementations cloned by tools/download_models.sh
+tools/ref/
+
 # editor
 .vscode/
