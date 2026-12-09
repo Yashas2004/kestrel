@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "kestrel/ops.hpp"
+#include "kestrel/quant.hpp"
 #include "kestrel/tensor.hpp"
 #include "kestrel/threading.hpp"
 
@@ -122,6 +123,104 @@ BENCHMARK(BM_Matvec)
     ->ArgsProduct({{4096, 11008}, {1, 6}})
     ->UseRealTime()
     ->Unit(benchmark::kMicrosecond);
+
+// Number of weight copies to cycle through so each iteration reads from DRAM,
+// as a decode step does, rather than from the 20 MiB L3: at least 160 MB in all.
+std::size_t copies_to_defeat_cache(std::size_t bytes_per_copy) {
+    constexpr std::size_t kTotalBytes = 160u * 1000u * 1000u;
+    return (kTotalBytes + bytes_per_copy - 1) / bytes_per_copy;
+}
+
+// Q8_0 weights [out, in] times a pre-quantized activation; BW counts weight
+// bytes read (34 bytes per 32 weights). Shapes are TinyLlama's ffn_down
+// [2048, 5632] and output [32000, 2048]. Weights are cycled through enough
+// copies to exceed L3 (see copies_to_defeat_cache).
+void BM_MatvecQ8_0(benchmark::State& state) {
+    const auto out = static_cast<std::size_t>(state.range(0));
+    const auto in = static_cast<std::size_t>(state.range(1));
+    kestrel::set_num_threads(static_cast<int>(state.range(2)));
+    const Tensor w_float = random_tensor({out, in}, 10);
+    const Tensor x_float = random_tensor({in}, 11);
+    const std::size_t blocks_per_row = in / kestrel::kQ8_0BlockValues;
+    std::vector<kestrel::BlockQ8_0> w(out * blocks_per_row);
+    for (std::size_t o = 0; o < out; ++o) {
+        ops::quantize_row_q8_0(w_float.data() + o * in, w.data() + o * blocks_per_row, in);
+    }
+    const std::size_t weight_bytes = w.size() * sizeof(kestrel::BlockQ8_0);
+    const std::vector<std::vector<kestrel::BlockQ8_0>> copies(copies_to_defeat_cache(weight_bytes),
+                                                              w);
+    std::vector<kestrel::BlockQ8_0> x(blocks_per_row);
+    ops::quantize_row_q8_0(x_float.data(), x.data(), in);
+    std::vector<float> y(out);
+
+    std::size_t next = 0;
+    for (auto _ : state) {
+        ops::matvec_q8_0(copies[next].data(), x.data(), y.data(), out, in);
+        benchmark::DoNotOptimize(y.data());
+        benchmark::ClobberMemory();
+        next = (next + 1) % copies.size();
+    }
+
+    state.counters["BW"] = benchmark::Counter(
+        static_cast<double>(weight_bytes) * static_cast<double>(state.iterations()),
+        benchmark::Counter::kIsRate);
+}
+BENCHMARK(BM_MatvecQ8_0)
+    ->ArgNames({"out", "in", "threads"})
+    ->Args({2048, 5632, 1})
+    ->Args({2048, 5632, 6})
+    ->Args({32000, 2048, 1})
+    ->Args({32000, 2048, 6})
+    ->UseRealTime()
+    ->Unit(benchmark::kMicrosecond);
+
+// The f32 matvec on the same shapes and with the same cache defeat, for
+// comparison (4 bytes per weight).
+void BM_MatvecF32Shapes(benchmark::State& state) {
+    const auto out = static_cast<std::size_t>(state.range(0));
+    const auto in = static_cast<std::size_t>(state.range(1));
+    kestrel::set_num_threads(static_cast<int>(state.range(2)));
+    const Tensor w = random_tensor({out, in}, 12);
+    const std::vector<float> w_values(w.data(), w.data() + out * in);
+    const std::size_t weight_bytes = out * in * sizeof(float);
+    const std::vector<std::vector<float>> copies(copies_to_defeat_cache(weight_bytes), w_values);
+    const Tensor x = random_tensor({in}, 13);
+    std::vector<float> y(out);
+
+    std::size_t next = 0;
+    for (auto _ : state) {
+        ops::matvec(copies[next].data(), x.data(), y.data(), out, in);
+        benchmark::DoNotOptimize(y.data());
+        benchmark::ClobberMemory();
+        next = (next + 1) % copies.size();
+    }
+
+    state.counters["BW"] = benchmark::Counter(
+        static_cast<double>(weight_bytes) * static_cast<double>(state.iterations()),
+        benchmark::Counter::kIsRate);
+}
+BENCHMARK(BM_MatvecF32Shapes)
+    ->ArgNames({"out", "in", "threads"})
+    ->Args({2048, 5632, 1})
+    ->Args({2048, 5632, 6})
+    ->Args({32000, 2048, 1})
+    ->Args({32000, 2048, 6})
+    ->UseRealTime()
+    ->Unit(benchmark::kMicrosecond);
+
+// Quantizing one activation vector, done once per matvec input.
+void BM_QuantizeRowQ8_0(benchmark::State& state) {
+    const auto n = static_cast<std::size_t>(state.range(0));
+    const Tensor x = random_tensor({n}, 14);
+    std::vector<kestrel::BlockQ8_0> blocks(n / kestrel::kQ8_0BlockValues);
+    for (auto _ : state) {
+        ops::quantize_row_q8_0(x.data(), blocks.data(), n);
+        benchmark::DoNotOptimize(blocks.data());
+        benchmark::ClobberMemory();
+    }
+    state.SetItemsProcessed(state.iterations() * static_cast<std::int64_t>(n));
+}
+BENCHMARK(BM_QuantizeRowQ8_0)->Arg(2048)->Arg(5632)->Unit(benchmark::kMicrosecond);
 
 void BM_Softmax(benchmark::State& state) {
     const Tensor x = random_tensor({64, 4096}, 3);

@@ -54,7 +54,8 @@ add_library(kestrel
     src/model.cpp
     src/tokenizer.cpp
     src/transformer.cpp
-    src/gguf.cpp)
+    src/gguf.cpp
+    src/quant.cpp)
 target_include_directories(kestrel PUBLIC include)
 target_link_libraries(kestrel PRIVATE kestrel_warnings kestrel_sanitizers kestrel_native)
 

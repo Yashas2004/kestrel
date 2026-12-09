@@ -1,0 +1,81 @@
+CPU: 13th Gen Intel(R) Core(TM) i5-13450HX (6 P-cores w/ HT + 4 E-cores = 16 threads; WSL2 reports 8x2)
+Build: Release (-O3 -DNDEBUG -march=native), OpenMP, KESTREL_SANITIZE=OFF, c++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+BM_MatvecQ8_0: Q8_0 W[out,in] x pre-quantized Q8_0 x[in]. BW = weight bytes read per second (34 bytes / 32 weights).
+BM_MatvecF32Shapes: f32 row-dot matvec on the same shapes (4 bytes / weight), for comparison.
+Shapes: TinyLlama ffn_down [2048,5632] (12.3 MB as Q8_0) and output [32000,2048] (139 MB as Q8_0).
+Both benches cycle through copies of W totalling >= 160 MB so every iteration streams from DRAM, as decode does
+(a single [2048,5632] Q8_0 copy fits in the 20 MiB L3 and measured 84 GB/s at 6 threads: cache, not DRAM).
+Read-only STREAM ceiling from docs/bench/05: 58.5 GB/s (6 threads), 24.2 GB/s (1 thread).
+Command: ./build-release/bench/kestrel_bench --benchmark_filter='Q8_0|F32Shapes' --benchmark_repetitions=5 --benchmark_report_aggregates_only=true
+Real (wall) time.
+
+Summary (medians):
+  shape          threads  Q8_0 time  Q8_0 BW     f32 time  f32 BW      Q8_0 wall-time speedup
+  [2048,5632]    1          827 us   14.8 GB/s   2181 us   21.2 GB/s   2.64x
+  [2048,5632]    6          278 us   44.1 GB/s    980 us   47.1 GB/s   3.53x
+  [32000,2048]   1         4684 us   14.9 GB/s  12332 us   21.3 GB/s   2.63x
+  [32000,2048]   6         1537 us   45.3 GB/s   5550 us   47.2 GB/s   3.61x
+  quantize_row_q8_0: ~740-750 M floats/s (2.6 us for 2048, 7.2 us for 5632), negligible per matvec.
+
+Reading:
+- 6 threads: Q8_0 streams at ~77% of the 58.5 GB/s read ceiling, about the same as f32, so it is
+  bandwidth-bound and the 3.76x smaller weights turn into a ~3.6x faster matvec.
+- 1 thread: compute-bound at ~14.8 GB/s (f32 reaches 21 GB/s). Per 32 weights the kernel does two
+  scalar fp16->f32 conversions, a multiply and broadcast, sign/maddubs/madd, a convert and an fma.
+  A time-boxed experiment with two accumulators (breaking the fma chain) gained only 3-4%, so the
+  chain is not the limit, and it would change the summation order. The kernel is kept bit-identical
+  to ggml's AVX2 ggml_vec_dot_q8_0_q8_0 (checked with a scratch program against libggml-cpu: 2000
+  random rows, 0 mismatches in quantize or dot), which matters for matching llama.cpp near ties.
+
+2026-12-09T16:42:22+00:00
+Running ./build-release/bench/kestrel_bench
+Run on (16 X 2611.2 MHz CPU s)
+CPU Caches:
+  L1 Data 48 KiB (x8)
+  L1 Instruction 32 KiB (x8)
+  L2 Unified 1280 KiB (x8)
+  L3 Unified 20480 KiB (x1)
+Load Average: 0.94, 1.28, 1.43
+--------------------------------------------------------------------------------------------------------------------------
+Benchmark                                                                Time             CPU   Iterations UserCounters...
+--------------------------------------------------------------------------------------------------------------------------
+BM_MatvecQ8_0/out:2048/in:5632/threads:1/real_time_mean                829 us          904 us            5 BW=14.7851G/s
+BM_MatvecQ8_0/out:2048/in:5632/threads:1/real_time_median              827 us          902 us            5 BW=14.8238G/s
+BM_MatvecQ8_0/out:2048/in:5632/threads:1/real_time_stddev             6.25 us         6.79 us            5 BW=111.294M/s
+BM_MatvecQ8_0/out:2048/in:5632/threads:1/real_time_cv                 0.75 %          0.75 %             5 BW=0.75%
+BM_MatvecQ8_0/out:2048/in:5632/threads:6/real_time_mean                278 us          303 us            5 BW=44.0981G/s
+BM_MatvecQ8_0/out:2048/in:5632/threads:6/real_time_median              278 us          303 us            5 BW=44.1242G/s
+BM_MatvecQ8_0/out:2048/in:5632/threads:6/real_time_stddev             3.55 us         3.87 us            5 BW=560.935M/s
+BM_MatvecQ8_0/out:2048/in:5632/threads:6/real_time_cv                 1.28 %          1.28 %             5 BW=1.27%
+BM_MatvecQ8_0/out:32000/in:2048/threads:1/real_time_mean              4723 us         5152 us            5 BW=14.7526G/s
+BM_MatvecQ8_0/out:32000/in:2048/threads:1/real_time_median            4684 us         5110 us            5 BW=14.8649G/s
+BM_MatvecQ8_0/out:32000/in:2048/threads:1/real_time_stddev             130 us          143 us            5 BW=402.019M/s
+BM_MatvecQ8_0/out:32000/in:2048/threads:1/real_time_cv                2.76 %          2.77 %             5 BW=2.73%
+BM_MatvecQ8_0/out:32000/in:2048/threads:6/real_time_mean              1541 us         1682 us            5 BW=45.1933G/s
+BM_MatvecQ8_0/out:32000/in:2048/threads:6/real_time_median            1537 us         1677 us            5 BW=45.2987G/s
+BM_MatvecQ8_0/out:32000/in:2048/threads:6/real_time_stddev            37.0 us         40.4 us            5 BW=1.08118G/s
+BM_MatvecQ8_0/out:32000/in:2048/threads:6/real_time_cv                2.40 %          2.40 %             5 BW=2.39%
+BM_MatvecF32Shapes/out:2048/in:5632/threads:1/real_time_mean          2186 us         2385 us            5 BW=21.1094G/s
+BM_MatvecF32Shapes/out:2048/in:5632/threads:1/real_time_median        2181 us         2380 us            5 BW=21.1516G/s
+BM_MatvecF32Shapes/out:2048/in:5632/threads:1/real_time_stddev        33.4 us         36.4 us            5 BW=320.219M/s
+BM_MatvecF32Shapes/out:2048/in:5632/threads:1/real_time_cv            1.53 %          1.53 %             5 BW=1.52%
+BM_MatvecF32Shapes/out:2048/in:5632/threads:6/real_time_mean           984 us         1074 us            5 BW=46.879G/s
+BM_MatvecF32Shapes/out:2048/in:5632/threads:6/real_time_median         980 us         1070 us            5 BW=47.059G/s
+BM_MatvecF32Shapes/out:2048/in:5632/threads:6/real_time_stddev        18.9 us         20.6 us            5 BW=895.705M/s
+BM_MatvecF32Shapes/out:2048/in:5632/threads:6/real_time_cv            1.92 %          1.92 %             5 BW=1.91%
+BM_MatvecF32Shapes/out:32000/in:2048/threads:1/real_time_mean        12327 us        13448 us            5 BW=21.2662G/s
+BM_MatvecF32Shapes/out:32000/in:2048/threads:1/real_time_median      12332 us        13454 us            5 BW=21.2564G/s
+BM_MatvecF32Shapes/out:32000/in:2048/threads:1/real_time_stddev       75.4 us         82.2 us            5 BW=129.759M/s
+BM_MatvecF32Shapes/out:32000/in:2048/threads:1/real_time_cv           0.61 %          0.61 %             5 BW=0.61%
+BM_MatvecF32Shapes/out:32000/in:2048/threads:6/real_time_mean         5519 us         6021 us            5 BW=47.5334G/s
+BM_MatvecF32Shapes/out:32000/in:2048/threads:6/real_time_median       5550 us         6055 us            5 BW=47.2289G/s
+BM_MatvecF32Shapes/out:32000/in:2048/threads:6/real_time_stddev        173 us          188 us            5 BW=1.47015G/s
+BM_MatvecF32Shapes/out:32000/in:2048/threads:6/real_time_cv           3.13 %          3.13 %             5 BW=3.09%
+BM_QuantizeRowQ8_0/2048_mean                                          2.60 us         2.77 us            5 items_per_second=738.913M/s
+BM_QuantizeRowQ8_0/2048_median                                        2.63 us         2.77 us            5 items_per_second=739.641M/s
+BM_QuantizeRowQ8_0/2048_stddev                                       0.047 us        0.010 us            5 items_per_second=2.77212M/s
+BM_QuantizeRowQ8_0/2048_cv                                            1.79 %          0.38 %             5 items_per_second=0.38%
+BM_QuantizeRowQ8_0/5632_mean                                          7.18 us         7.53 us            5 items_per_second=748.367M/s
+BM_QuantizeRowQ8_0/5632_median                                        7.17 us         7.51 us            5 items_per_second=749.817M/s
+BM_QuantizeRowQ8_0/5632_stddev                                       0.048 us        0.050 us            5 items_per_second=4.92447M/s
+BM_QuantizeRowQ8_0/5632_cv                                            0.66 %          0.66 %             5 items_per_second=0.66%
