@@ -30,7 +30,8 @@ endif()
 
 # --- The core library ----------------------------------------------------
 add_library(kestrel
-    src/version.cpp)
+    src/version.cpp
+    src/tensor.cpp)
 target_include_directories(kestrel PUBLIC include)
 target_link_libraries(kestrel PRIVATE kestrel_warnings kestrel_sanitizers)
 
