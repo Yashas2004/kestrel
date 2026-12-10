@@ -15,4 +15,10 @@ target_link_libraries(kestrel_tests PRIVATE kestrel kestrel_warnings kestrel_san
     GTest::gtest_main)
 # Lets tests find models/ and tests/data/ regardless of the working directory.
 target_compile_definitions(kestrel_tests PRIVATE KESTREL_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
-gtest_discover_tests(kestrel_tests)
+# Under a parallel ctest every test process starts a full OpenMP team, and
+# with the default (active) wait policy idle workers spin between parallel
+# regions: ctest -j N then runs N x 16 spinning threads on 16 hardware threads
+# and the slow (sanitized) tests thrash. Passive waiting puts idle workers to
+# sleep. It changes no result: every kernel's output is independent of the
+# thread schedule.
+gtest_discover_tests(kestrel_tests PROPERTIES ENVIRONMENT "OMP_WAIT_POLICY=passive")
