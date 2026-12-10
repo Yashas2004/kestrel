@@ -5,8 +5,8 @@
 #include <algorithm>
 #include <cmath>
 #include <complex>
-#include <cstdint>
 #include <cstddef>
+#include <cstdint>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -251,8 +251,8 @@ TEST(KVCache, F16StoresHalfBitsAndHalvesMemory) {
 
     // Exactly representable values come back unchanged; 1 + 2^-12 is halfway
     // between two halves and rounds to even (1.0); 70000 overflows to inf.
-    const Tensor k(Shape{2, 4}, {1.0f, -2.5f, 0.0f, 65504.0f, 1.0f + 0x1.0p-12f, 0.1f, 70000.0f,
-                                 -0x1.0p-24f});
+    const Tensor k(Shape{2, 4},
+                   {1.0f, -2.5f, 0.0f, 65504.0f, 1.0f + 0x1.0p-12f, 0.1f, 70000.0f, -0x1.0p-24f});
     const Tensor v = random_tensor({2, 4}, 12);
     f16.write(1, 3, k, v);
 
@@ -306,8 +306,7 @@ struct AttentionCase {
     std::size_t pos;
 };
 
-void check_attention(const AttentionCase& c, unsigned seed,
-                     ops::KVType type = ops::KVType::F32) {
+void check_attention(const AttentionCase& c, unsigned seed, ops::KVType type = ops::KVType::F32) {
     SCOPED_TRACE("heads " + std::to_string(c.n_heads) + ", kv heads " +
                  std::to_string(c.n_kv_heads) + ", head_dim " + std::to_string(c.head_dim) +
                  ", pos " + std::to_string(c.pos) + ", " + ops::kv_type_name(type));
@@ -364,8 +363,8 @@ TEST(Attention, F16CacheMatchesNaive) {
 }
 
 // Writes the same random keys and values for positions 0..pos into each cache.
-void fill_caches(std::vector<KVCache*> caches, std::size_t layer, std::size_t pos,
-                 unsigned seed, bool round_to_f16 = false) {
+void fill_caches(std::vector<KVCache*> caches, std::size_t layer, std::size_t pos, unsigned seed,
+                 bool round_to_f16 = false) {
     const Shape kv_shape{caches[0]->n_kv_heads(), caches[0]->head_dim()};
     for (std::size_t t = 0; t <= pos; ++t) {
         Tensor k = random_tensor(kv_shape, seed + 2 * t);
@@ -388,8 +387,8 @@ TEST(Attention, F16CacheEqualsF32CacheOfTheRoundedValues) {
     // two cache types must agree bit for bit, at any thread count.
     ThreadCountGuard guard;
     const int max_threads = kestrel::get_num_threads();
-    for (const AttentionCase& c : {AttentionCase{4, 4, 16, 0}, AttentionCase{8, 2, 16, 9},
-                                   AttentionCase{32, 4, 64, 200}}) {
+    for (const AttentionCase& c :
+         {AttentionCase{4, 4, 16, 0}, AttentionCase{8, 2, 16, 9}, AttentionCase{32, 4, 64, 200}}) {
         SCOPED_TRACE("heads " + std::to_string(c.n_heads) + ", pos " + std::to_string(c.pos));
         KVCache f32(1, c.pos + 1, c.n_kv_heads, c.head_dim);
         KVCache f16(1, c.pos + 1, c.n_kv_heads, c.head_dim, ops::KVType::F16);

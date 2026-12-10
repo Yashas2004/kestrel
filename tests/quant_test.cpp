@@ -154,7 +154,8 @@ TEST(Fp16, RowConversionsMatchOneValueConversions) {
     std::vector<std::uint16_t> rounded(values.size());
     kestrel::fp32_to_fp16_row(values.data(), rounded.data(), values.size());
     for (std::size_t i = 0; i < values.size(); ++i) {
-        ASSERT_EQ(rounded[i], kestrel::fp32_to_fp16(values[i])) << "float bits " << bits_of(values[i]);
+        ASSERT_EQ(rounded[i], kestrel::fp32_to_fp16(values[i]))
+            << "float bits " << bits_of(values[i]);
     }
 }
 

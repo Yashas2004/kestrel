@@ -68,9 +68,7 @@ void rope(Tensor& x, std::size_t pos, std::size_t head_dim, float theta) {
 
 // --- KV cache ------------------------------------------------------------------
 
-const char* kv_type_name(KVType type) {
-    return type == KVType::F16 ? "f16" : "f32";
-}
+const char* kv_type_name(KVType type) { return type == KVType::F16 ? "f16" : "f32"; }
 
 KVCache::KVCache(std::size_t n_layers, std::size_t max_seq_len, std::size_t n_kv_heads,
                  std::size_t head_dim, KVType type)
@@ -185,9 +183,7 @@ namespace {
 // converted into `scratch` (head_dim floats) first. Either way the attention
 // arithmetic below is the same, so an F16 cache gives exactly the result of
 // an F32 cache holding the fp16-rounded values.
-inline const float* row_f32(const float* row, float* /*scratch*/, std::size_t /*n*/) {
-    return row;
-}
+inline const float* row_f32(const float* row, float* /*scratch*/, std::size_t /*n*/) { return row; }
 inline const float* row_f32(const std::uint16_t* row, float* scratch, std::size_t n) {
     fp16_to_fp32_row(row, scratch, n);
     return scratch;
