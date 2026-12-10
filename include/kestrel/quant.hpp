@@ -116,6 +116,18 @@ float dot_q4_0_q8_0_portable(const BlockQ4_0* x, const BlockQ8_0* y, std::size_t
 // per pass, rows split across threads, bit-identical to dot_q4_0_q8_0.
 void matvec_q4_0(const BlockQ4_0* W, const BlockQ8_0* x, float* y, std::size_t out, std::size_t in);
 
+// Batched versions for prompt processing: Y[t, o] = dot(W[o, :], X[t, :]) for
+// n_tokens activation rows X (each in / 32 Q8_0 blocks, row after row) and Y
+// [n_tokens, out]. Each group of 4 weight rows is read once from memory and
+// used for every token, so weight traffic no longer grows with n_tokens.
+// Every Y[t, o] gets exactly the per-block arithmetic of the single-token
+// kernel, in the same order, so it is bit-identical to matvec_q8_0 /
+// matvec_q4_0 on row t of X, at any thread count.
+void matmul_q8_0(const BlockQ8_0* W, const BlockQ8_0* X, float* Y, std::size_t out, std::size_t in,
+                 std::size_t n_tokens);
+void matmul_q4_0(const BlockQ4_0* W, const BlockQ8_0* X, float* Y, std::size_t out, std::size_t in,
+                 std::size_t n_tokens);
+
 // Q6_K to floats, as ggml's dequantize_row_q6_K: for n values (n a multiple
 // of 256), y = (d * scale) * (q - 32).
 void dequantize_row_q6_K(const BlockQ6_K* x, float* y, std::size_t n);

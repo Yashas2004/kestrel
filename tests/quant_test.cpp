@@ -709,6 +709,48 @@ TEST_P(MatvecQ8_0Test, Q4_0RowsMatchReferenceAtEveryThreadCount) {
     kestrel::set_num_threads(saved);
 }
 
+// The batched kernels give, for every token, exactly the single-token
+// matvec's bits: row tails (out % 4), token tails (odd counts), and 1 or 4
+// threads.
+TEST(MatmulQuantized, EveryTokenMatchesMatvecBitForBit) {
+    const int saved = kestrel::get_num_threads();
+    for (const auto& [out, in] : {std::pair<std::size_t, std::size_t>{1, 32},
+                                  {7, 96},
+                                  {64, 2048},
+                                  {258, 2048},
+                                  {32, 5632}}) {
+        const std::size_t blocks_per_row = in / kQ8_0BlockValues;
+        const std::vector<BlockQ8_0> w8 = random_blocks(out * blocks_per_row, 70);
+        const std::vector<BlockQ4_0> w4 = random_q4_0_blocks(out * blocks_per_row, 71);
+        for (std::size_t n_tokens : {std::size_t{1}, std::size_t{2}, std::size_t{5}}) {
+            const std::vector<BlockQ8_0> x =
+                random_activation_blocks(n_tokens * blocks_per_row, 72);
+            for (int threads : {1, 4}) {
+                kestrel::set_num_threads(threads);
+                std::vector<float> y8(n_tokens * out);
+                std::vector<float> y4(n_tokens * out);
+                ops::matmul_q8_0(w8.data(), x.data(), y8.data(), out, in, n_tokens);
+                ops::matmul_q4_0(w4.data(), x.data(), y4.data(), out, in, n_tokens);
+                for (std::size_t t = 0; t < n_tokens; ++t) {
+                    std::vector<float> e8(out);
+                    std::vector<float> e4(out);
+                    ops::matvec_q8_0(w8.data(), x.data() + t * blocks_per_row, e8.data(), out, in);
+                    ops::matvec_q4_0(w4.data(), x.data() + t * blocks_per_row, e4.data(), out, in);
+                    for (std::size_t o = 0; o < out; ++o) {
+                        ASSERT_EQ(bits_of(y8[t * out + o]), bits_of(e8[o]))
+                            << out << "x" << in << " Q8_0 token " << t << " row " << o << ", "
+                            << threads << " threads";
+                        ASSERT_EQ(bits_of(y4[t * out + o]), bits_of(e4[o]))
+                            << out << "x" << in << " Q4_0 token " << t << " row " << o << ", "
+                            << threads << " threads";
+                    }
+                }
+            }
+        }
+    }
+    kestrel::set_num_threads(saved);
+}
+
 INSTANTIATE_TEST_SUITE_P(Shapes, MatvecQ8_0Test,
                          ::testing::Values(MatvecCase{1, 32}, MatvecCase{3, 96},
                                            MatvecCase{257, 2048}, MatvecCase{64, 5632}));

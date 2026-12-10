@@ -536,6 +536,101 @@ void dot_rows(const WeightBlock* W, std::size_t blocks_per_row, const BlockQ8_0*
 #endif
 }
 
+// Tokens per tile of the batched kernel: each weight block, once loaded and
+// expanded, feeds this many tokens' accumulators. Of 1-4, measured on
+// TinyLlama's three matrix shapes with 128 tokens at 6 threads, 4 was best
+// or tied (Q8_0 ~20 ms against ~26 for 1; Q4_0 23-27 against 36-44), though
+// 4 x 4 accumulators plus operands exceed the 16 AVX2 registers.
+constexpr std::size_t kTokensPerTile = 4;
+
+// Y[t * ldy + r] = dot(W row r, X row t) for r < R, t < T: dot_rows for T
+// activation rows at once. Each weight block is loaded and expanded once per
+// tile and used for all T tokens. Every (r, t) accumulator sees exactly
+// dot_rows' per-block arithmetic in the same order, so each result is
+// bit-identical to the single-token kernel.
+template <std::size_t R, std::size_t T, typename WeightBlock>
+void dot_tile(const WeightBlock* W, std::size_t blocks_per_row, const BlockQ8_0* X, float* Y,
+              std::size_t ldy) {
+#if defined(KESTREL_Q8_AVX2)
+    __m256 acc[R][T];
+    for (std::size_t r = 0; r < R; ++r) {
+        for (std::size_t t = 0; t < T; ++t) {
+            acc[r][t] = _mm256_setzero_ps();
+        }
+    }
+    for (std::size_t b = 0; b < blocks_per_row; ++b) {
+        float dx[T];
+        __m256i qx[T];
+        for (std::size_t t = 0; t < T; ++t) {
+            const BlockQ8_0& x = X[t * blocks_per_row + b];
+            dx[t] = fp16_to_fp32(x.d);
+            qx[t] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x.qs));
+        }
+        for (std::size_t r = 0; r < R; ++r) {
+            const WeightBlock& w = W[r * blocks_per_row + b];
+            prefetch_ahead(&w);
+            const float dw = fp16_to_fp32(w.d);
+            const __m256i qw = load_values(w);
+            for (std::size_t t = 0; t < T; ++t) {
+                // The weight's scale first, as in dot_rows.
+                const __m256 d = _mm256_set1_ps(dw * dx[t]);
+                acc[r][t] = fma_block(d, qw, qx[t], acc[r][t]);
+            }
+        }
+    }
+    for (std::size_t t = 0; t < T; ++t) {
+        __m256 row_acc[R];
+        for (std::size_t r = 0; r < R; ++r) {
+            row_acc[r] = acc[r][t];
+        }
+        store_sums(row_acc, R, Y + t * ldy);
+    }
+#else
+    for (std::size_t t = 0; t < T; ++t) {
+        for (std::size_t r = 0; r < R; ++r) {
+            Y[t * ldy + r] =
+                dot_one_row(W + r * blocks_per_row, X + t * blocks_per_row, blocks_per_row);
+        }
+    }
+#endif
+}
+
+// The batched matvec: for each group of kRowsPerPass weight rows (handed out
+// dynamically as in matvec_rows), every token in tiles of kTokensPerTile.
+// A group's weights (at most ~24 KB for TinyLlama's 5632-wide rows) stay in
+// L1 while all tokens pass over them. The last out % kRowsPerPass rows go one
+// row and one token at a time.
+template <typename WeightBlock>
+void matmul_rows(const WeightBlock* W, const BlockQ8_0* X, float* Y, std::size_t out,
+                 std::size_t in, std::size_t n_tokens) {
+    const std::size_t blocks_per_row = in / kQ8_0BlockValues;
+    const std::size_t groups = out / kRowsPerPass;
+    const std::size_t full_tiles = n_tokens / kTokensPerTile;
+    [[maybe_unused]] const bool use_threads = out * in * n_tokens >= kQ8MatvecParallelMinWork;
+    [[maybe_unused]] constexpr std::size_t kChunkGroups = kRowsPerChunk / kRowsPerPass;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, kChunkGroups) if (use_threads)
+#endif
+    for (std::size_t g = 0; g < groups; ++g) {
+        const std::size_t o = g * kRowsPerPass;
+        const WeightBlock* rows = W + o * blocks_per_row;
+        for (std::size_t tile = 0; tile < full_tiles; ++tile) {
+            const std::size_t t = tile * kTokensPerTile;
+            dot_tile<kRowsPerPass, kTokensPerTile>(rows, blocks_per_row, X + t * blocks_per_row,
+                                                   Y + t * out + o, out);
+        }
+        for (std::size_t t = full_tiles * kTokensPerTile; t < n_tokens; ++t) {
+            dot_rows<kRowsPerPass>(rows, blocks_per_row, X + t * blocks_per_row, Y + t * out + o);
+        }
+    }
+    for (std::size_t o = groups * kRowsPerPass; o < out; ++o) {
+        for (std::size_t t = 0; t < n_tokens; ++t) {
+            Y[t * out + o] =
+                dot_one_row(W + o * blocks_per_row, X + t * blocks_per_row, blocks_per_row);
+        }
+    }
+}
+
 // Groups of kRowsPerPass rows, handed out dynamically in chunks of
 // kRowsPerChunk rows; the last out % kRowsPerPass rows one at a time.
 //
@@ -570,6 +665,16 @@ void matvec_rows(const WeightBlock* W, const BlockQ8_0* x, float* y, std::size_t
 void matvec_q8_0(const BlockQ8_0* W, const BlockQ8_0* x, float* y, std::size_t out,
                  std::size_t in) {
     matvec_rows(W, x, y, out, in);
+}
+
+void matmul_q8_0(const BlockQ8_0* W, const BlockQ8_0* X, float* Y, std::size_t out, std::size_t in,
+                 std::size_t n_tokens) {
+    matmul_rows(W, X, Y, out, in, n_tokens);
+}
+
+void matmul_q4_0(const BlockQ4_0* W, const BlockQ8_0* X, float* Y, std::size_t out, std::size_t in,
+                 std::size_t n_tokens) {
+    matmul_rows(W, X, Y, out, in, n_tokens);
 }
 
 void matvec_q6_K(const BlockQ6_K* W, const BlockQ8_K* x, float* y, std::size_t out,
