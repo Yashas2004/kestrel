@@ -77,6 +77,7 @@ decode: 35 tokens in 0.899 s = 38.94 tok/s, 42.8 GB/s of weights (1099.4 MB per 
 | `--steps N` | positions to run, prompt included (default 256; 0 means the context size) |
 | `--ctx N` | KV cache size in positions (default 2048, or the model's training context if smaller) |
 | `--threads N` | threads for the kernels (default: all) |
+| `--kv-type T` | KV cache element type: `f32` (default) or `f16`, half the memory (llama.cpp's default) |
 | `--temp T` | sampling temperature (default 0: greedy argmax) |
 | `--top-p P` | nucleus sampling threshold in [0, 1] (default 0.9; 0 or 1 samples from the whole distribution) |
 | `--seed N` | RNG seed for sampling (default 0: the current time, as run.c) |
@@ -92,6 +93,11 @@ top-p (nucleus) sampling, or sampling from the whole distribution when top-p is 
 `--steps` positions, or when the model generates EOS (llama2.c models also stop at BOS, as run.c
 does). `achieved tok/s` is timed from the first token, like run.c; `decode` counts only the steps
 after the prompt, like llama.cpp's "eval time".
+
+The KV cache holds f32 by default, as run.c's does. `--kv-type f16` stores keys and values as fp16
+(46.1 MB instead of 92.3 MB for TinyLlama's 2048 positions); attention converts each row back to
+f32 as it reads it, so the arithmetic after the rounding is unchanged. With `--debug-logits` the
+cache type and size are printed to stderr.
 
 ```sh
 # sampled, reproducible: the same text as llama2.c's  run stories15M.bin -t 1.0 -p 0.9 -s 42
@@ -166,6 +172,13 @@ differences never change the argmax on these prompts.
   [tests/data/tinyllama_q8_0_golden.txt](tests/data/tinyllama_q8_0_golden.txt). Logits are close
   but not bit-identical (mean top-1 difference about 0.03): ggml's elementwise ops (SiLU, softmax,
   RoPE angles) round differently.
+- The F16 KV cache does not explain the step-31 disagreement. With `--kv-type f16` kestrel still
+  picks " person" (17.2949 vs 17.2584, margin 0.0366, against 0.0418 with an f32 cache), so it
+  still differs from stock llama.cpp there. Rounding q to fp16 as well, as ggml's flash attention
+  does, was tried locally and still gave " person" (margin 0.0482). There is therefore no F16
+  golden file. Stories15M with an F16 cache still produces run.c's greedy tokens for every golden
+  prompt (a test). With an F16 cache, TinyLlama also differs from kestrel's own f32 run at step 62,
+  another near-tie (" but" by 0.0657, where the f32 cache gives " with" by 0.0188).
 - RoPE was checked in llama.cpp's source rather than assumed: the `llama` architecture uses ggml's
   normal mode, which rotates adjacent pairs, as kestrel does.
 
@@ -226,7 +239,7 @@ for Q8_0 plus a chat reply that must stop at EOS, the 41 before the near-tie for
 the AVX2 kernels are built in (skipped in a plain Debug build, where the scalar fallback would take
 minutes). Tests that need a model skip cleanly when `models/` is empty.
 
-**Build configurations.** All 130 tests pass in four configurations:
+**Build configurations.** All 155 tests pass in four configurations:
 
 | Configuration | Purpose |
 |---|---|
@@ -240,7 +253,9 @@ multinomial and top-p boundaries, ties, sampling frequencies), chat sessions (a 
 the kept KV cache equals feeding the whole conversation from position 0; the context-limit error
 and `/reset`), the GGUF parser (every metadata type, alignment edge cases, every truncation of a
 file throws), shape validation of models, fp16 conversion (every half value, and
-all rounding cases against F16C), and the kernels against naive references.
+all rounding cases against F16C, one value and whole rows), the F16 KV cache (attention equals an
+f32 cache holding the fp16-rounded values, bit for bit, at any thread count), and the kernels
+against naive references.
 
 ## Performance
 
@@ -351,10 +366,10 @@ dispatches on its type to the f32, Q8_0, Q4_0 or Q6_K matvec.
   store them. Each output is one contiguous dot product: no transpose, no reduction across
   threads, and results that do not depend on the thread count. (The earlier column-chunk GEMV
   reached 72% of the bandwidth ceiling; row-dot reached 91-98%.)
-- **Activations are quantized to Q8_0, as ggml does.** A Q8_0 matrix multiplies the Q8_0 version
-  of its input, so the inner loop is an int8 dot product. Each input is quantized once and shared
+- **Activations are quantized, as ggml does.** A Q8_0 or Q4_0 matrix multiplies the Q8_0 version
+  of its input, a Q6_K matrix the Q8_K version, so the inner loop is an integer dot product. Each input is quantized once and shared
   by every matrix that reads it (q/k/v, gate/up).
-- **Bit-exact with ggml where it matters.** The Q8_0 kernels keep ggml's operation order, even
+- **Bit-exact with ggml where it matters.** The quantized kernels keep ggml's operation order, even
   when a faster order exists (two accumulators was measured and rejected), so disagreements with
   llama.cpp come from elsewhere and can be explained.
 - **No allocation in the decode loop.** Activation buffers and the KV cache are allocated once;
@@ -376,9 +391,6 @@ dispatches on its type to the f32, Q8_0, Q4_0 or Q6_K matvec.
 - **Batched prefill.** Prompts are fed one token at a time. The packed matmul (89% of single-core
   peak) is benchmarked but not yet used: prefill as one matmul per weight would use it.
 - **Sampling.** Temperature and top-p (as llama2.c); no top-k, min-p or repetition penalty.
-- **F16 KV cache.** The cache is f32, twice the memory of llama.cpp's default. An F16 option
-  would halve it, and would remove the main known source of disagreement with stock llama.cpp
-  (the step-31 near-tie above).
 - **Chat templates.** Only TinyLlama's Zephyr-style template is recognized; there is no Jinja
   engine. Outside chat mode, special-token text in a prompt is not parsed.
 - Llama architecture only; Linux x86-64 only; AVX2 for speed.
