@@ -60,6 +60,25 @@ The quantized formats are ggml's, byte for byte (`static_assert`ed in
 | Q6_K (weights) | 256 | 210 | `ql[128]` low 4 bits, `qh[64]` high 2 bits, `scales[16]` int8 (one per 16 values), `d` fp16 | `d * scale * (q - 32)` |
 | Q8_K (activations) | 256 | 292 | `d` float, `qs[256]` int8, `bsums[16]` int16 sums of each 16 q | `d * q` |
 
+Byte offsets within one block:
+
+```mermaid
+flowchart LR
+    subgraph Q80["Q8_0: 34 bytes, 32 values"]
+        direction LR
+        a1["0-1<br/>d (fp16)"] --- a2["2-33<br/>qs[32]: int8, one per value"]
+    end
+    subgraph Q40["Q4_0: 18 bytes, 32 values"]
+        direction LR
+        b1["0-1<br/>d (fp16)"] --- b2["2-17<br/>qs[16]: byte j = element j (low nibble)<br/>and element j+16 (high nibble)"]
+    end
+    subgraph Q6K["Q6_K: 210 bytes, 256 values"]
+        direction LR
+        c1["0-127<br/>ql[128]: low 4 bits"] --- c2["128-191<br/>qh[64]: high 2 bits"] --- c3["192-207<br/>scales[16]: int8,<br/>one per 16 values"] --- c4["208-209<br/>d (fp16)"]
+    end
+    Q80 ~~~ Q40 ~~~ Q6K
+```
+
 ## The forward pass
 
 ### One decode step
@@ -125,6 +144,23 @@ shared by every matrix that reads it (q/k/v, gate/up). Quantizing a 2048-wide ro
 
 The Q8_0 and Q4_0 matvec (`matvec_rows` in `src/quant.cpp`):
 
+```mermaid
+flowchart LR
+    X["x: f32 activations<br/>[in]"] --> QZ["quantize once<br/>Q8_0 blocks (32 values, fp16 scale)<br/>or Q8_K blocks (256 values)"]
+    W[("W: [out, in] weight rows<br/>mmap'd, file layout")] --> SPLIT
+    SPLIT["rows split into 64-row chunks<br/>schedule(dynamic): next free thread<br/>takes the next chunk"] --> GRP
+    QZ --> GRP
+    subgraph GRP["per thread: groups of 4 rows"]
+        direction TB
+        PF["prefetch 272 B ahead<br/>on each of the 4 row streams"] --> LD["load x block once,<br/>convert its scale once"]
+        LD --> DOT["4 × int8 dot:<br/>sign trick, maddubs, madd"]
+        DOT --> FMA["acc[r] += d_w · d_x · sum<br/>(one FMA per block)"]
+        FMA -- "next block" --> PF
+    end
+    GRP --> HS["hsum in ggml's<br/>hsum_float_8 order"]
+    HS --> Y["y[o .. o+3]"]
+```
+
 - **4 rows per pass.** Each activation block is loaded and its scale converted once for 4 weight
   rows. 4 beat 1 and 2 ([10-q8_0-multirow](bench/10-q8_0-multirow.txt)).
 - **Software prefetch 272 bytes (8 Q8_0 blocks) ahead** along each of the 4 row streams. With 4
@@ -162,6 +198,28 @@ accumulation order would be faster (see [Performance](#performance)).
 
 `ops::matmul` is a BLIS/GotoBLAS-style packed matmul. It is a kernel exercise: the forward pass
 does not use it, because quantized prefill uses the bit-exact batched kernels above.
+
+The loop nest as `src/ops.cpp` runs it, with where each packed block lives:
+
+```mermaid
+%%{init: {"flowchart": {"wrappingWidth": 420}}}%%
+flowchart TB
+    JC["for jc in 0..N step NC = 4080<br/>(column block of B and C)"] --> PC
+    PC["for pc in 0..K step KC = 256<br/>(depth block)"] --> PB
+    PB["pack B: KC × NC → 16-wide panels<br/>~4 MiB, lives in L3<br/>omp for static, nowait"] --> PA
+    PA["pack ALL of A for this pc: round_up(M, 6) × KC<br/>shared by every thread, each panel packed once<br/>omp for static, then barrier"] --> TILES
+    TILES["omp for schedule(dynamic, 1) over (ic, jr) tiles<br/>ic step MC = 72 rows, jr step NR = 16 columns<br/>tile's A block 72 KiB → that core's L2"] --> IR
+    IR["for ir in 0..MC step MR = 6"] --> UK
+    UK["6x16 micro-kernel<br/>C tile in 12 YMM registers<br/>A micro-panel 6 KiB + B micro-panel 16 KiB in L1<br/>12 FMAs per k step"]
+    UK -. "next ir" .-> IR
+    IR -. "next tile" .-> TILES
+    TILES -. "barrier, next pc" .-> PC
+    PC -. "next jc" .-> JC
+```
+
+Textbook BLIS nests `jc → pc → pack B → ic → pack A → jr → ir`, packing one A block per ic. Here
+A is packed for all ic at once, cooperatively, before the (ic, jr) tiles are handed out. The
+reasons are below.
 
 - **Micro-kernel 6x16.** A 6 x 16 block of C lives in 12 AVX2 registers for the whole K loop. Each
   step loads 16 floats of B (2 registers), broadcasts 6 floats of A and does 12 FMAs: 15 of the 16
@@ -212,6 +270,53 @@ longer fits is refused until `/reset`.
 
 kestrel is checked against reference implementations, not only against itself. The references
 are built locally by `tools/download_models.sh`; no reference code is part of this repository.
+
+Each reference, what it checks, and the test that keeps it checked:
+
+```mermaid
+flowchart LR
+    subgraph REF["Reference"]
+        direction TB
+        RC["llama2.c run.c"]
+        LC["llama.cpp 279ba5e"]
+        GG["ggml libggml-cpu"]
+        SELF["kestrel itself"]
+    end
+    subgraph WHAT["What must agree"]
+        direction TB
+        W1["stories15M greedy text, byte for byte"]
+        W2["seeded sampling: RNG, temperature, top-p"]
+        W3["tokenizer ids, chat-template ids"]
+        W4["TinyLlama Q8_0: 64 greedy tokens<br/>Q4_0: 41 tokens, up to the near-tie"]
+        W5["Q8_0 / Q4_0 / Q6_K / Q8_K kernels:<br/>0 bit differences"]
+        W6["SIMD kernels = scalar reference, bit for bit"]
+        W7["batched prefill = token-by-token, bit for bit"]
+        W8["results identical at every thread count"]
+    end
+    subgraph TEST["Where it is checked"]
+        direction TB
+        T1["Stories15MTest.GreedyGenerationMatchesLlama2c"]
+        T2["Stories15MTest.SampledGenerationMatchesLlama2c<br/>Rng.MatchesLlama2c*"]
+        T3["TinyLlamaTest.TokenizerMatchesLlamaCpp<br/>TinyLlamaChatTest.*"]
+        T4["TinyLlamaTest.GreedyGenerationMatchesLlamaCpp<br/>TinyLlamaQ4_0Test.GreedyGenerationMatchesLlamaCpp"]
+        T5["local program linked to libggml-cpu<br/>(not in the repo)"]
+        T6["DotQ8_0.MatchesScalarReferenceExactly<br/>Q4_0, Q6_K .DotMatchesReferenceExactly<br/>Q8_K.ScaleSignTiesAndSums"]
+        T7["*.PrefillMatchesForwardBitForBit<br/>MatmulQuantized.EveryTokenMatchesMatvecBitForBit"]
+        T8["MatvecQ8_0Test.IdenticalAcrossThreadCounts<br/>Attention.MatchesNaiveWhenThreaded"]
+    end
+    RC --> W1 --> T1
+    RC --> W2 --> T2
+    LC --> W3 --> T3
+    LC --> W4 --> T4
+    GG --> W5 --> T5
+    W5 -. "pinned in the repo by" .-> T6
+    SELF --> W6 --> T6
+    SELF --> W7 --> T7
+    SELF --> W8 --> T8
+```
+
+Every test runs under four build configurations, two of them with ASan/UBSan (see
+[Tests](#tests)).
 
 ### stories15M vs llama2.c
 

@@ -106,8 +106,80 @@ Release), `KESTREL_OPENMP` (on), `KESTREL_SANITIZE` (ASan + UBSan, on for Debug)
 
 ## How it works
 
+The loaders map the weights without copying them. The Transformer runs prefill and decode, and
+it dispatches every matrix multiply to a kernel by weight type. The sampler picks each next
+token.
+
+```mermaid
+flowchart LR
+    CLI["kestrel_cli<br/>generate · chat"]
+    subgraph LOAD["Loaders: mmap, zero-copy"]
+        direction TB
+        GGUF["GGUF v3<br/>F32 · Q8_0 · Q4_0 · Q6_K"]
+        L2C["llama2.c checkpoint<br/>F32"]
+    end
+    TOK["Tokenizer<br/>BPE"]
+    TF["Transformer<br/>batched prefill · decode<br/>N decoder layers"]
+    SAMP["Sampler<br/>greedy · temperature + top-p"]
+    OUT["streamed text"]
+    subgraph KERN["Kernels: AVX2/FMA + scalar fallback"]
+        direction TB
+        MV["matvec: Q8_0 · Q4_0 · Q6_K · F32"]
+        MM["batched matmul: Q8_0 · Q4_0"]
+        ATT["attention · RoPE · RMSNorm · SwiGLU"]
+        GEMM["packed F32 GEMM 6x16<br/>(benchmarked, not on the model path)"]
+    end
+    KV[("KV cache<br/>f32 or f16")]
+    OMP{{"OpenMP<br/>dynamic chunks<br/>for P/E cores"}}
+
+    CLI -- "model path" --> LOAD
+    CLI -- "prompt" --> TOK
+    LOAD -- "vocabulary" --> TOK
+    LOAD -- "typed weight views" --> TF
+    TOK -- "token ids" --> TF
+    TF -- "logits" --> SAMP
+    SAMP -- "next token" --> TF
+    SAMP -- "decoded piece" --> OUT
+    TF --> KERN
+    TF <--> KV
+    OMP -.-> KERN
+```
+
+One decode step (`Transformer::forward`) for a single token. Batched prefill runs the same layers
+over up to 512 prompt tokens at once:
+
+```mermaid
+flowchart LR
+    T(["token id"]) --> EMB["embedding row<br/>→ residual x"]
+    EMB --> ATTB
+    subgraph ATTB["attention block (each layer)"]
+        direction TB
+        N1["RMSNorm"] --> Q1["quantize once<br/>Q8_0 or Q8_K"]
+        Q1 --> QKV["q, k, v matvecs"]
+        QKV --> ROPE["RoPE on q, k"]
+        ROPE --> KVW[("write k, v to<br/>KV cache at pos")]
+        KVW --> ATTN["attention over 0..pos<br/>grouped-query heads"]
+        ATTN --> WO["quantize → Wo matvec"]
+        WO --> R1(("x +="))
+    end
+    ATTB --> FFNB
+    subgraph FFNB["feed-forward block (each layer)"]
+        direction TB
+        N2["RMSNorm"] --> Q2["quantize once"]
+        Q2 --> GU["gate, up matvecs"]
+        GU --> SW["SwiGLU"]
+        SW --> DN["quantize → down matvec"]
+        DN --> R2(("x +="))
+    end
+    FFNB -- "next layer" --> ATTB
+    FFNB -- "after the last layer" --> FN["final RMSNorm"]
+    FN --> LOG["output matvec<br/>→ logits"]
+    LOG --> S(["sampler<br/>→ next token"])
+```
+
 The [architecture document](docs/ARCHITECTURE.md) covers the forward pass, batched prefill, each
-kernel, and the full verification record.
+kernel, and the full verification record, with diagrams of the GEMM loop nest, the quantized
+matvec and the verification strategy.
 
 ## Results
 
