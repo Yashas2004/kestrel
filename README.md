@@ -2,72 +2,81 @@
 
 [![CI](https://github.com/Yashas2004/kestrel/actions/workflows/ci.yml/badge.svg)](https://github.com/Yashas2004/kestrel/actions/workflows/ci.yml)
 
-kestrel is a small LLM inference engine written from scratch in C++20. It loads Llama-architecture
-models from GGUF files (F32, Q8_0, Q4_0 or Q6_K weights) and from Karpathy's llama2.c checkpoints,
-memory-maps the weights, and generates text on the CPU: greedily, by temperature and top-p
-sampling, or as an interactive chat with the model's chat template. The hot paths are hand-written:
-an AVX2/FMA packed matmul micro-kernel, row-dot matvecs for decode, and quantized kernels (Q8_0,
-Q4_0, Q6_K) that quantize activations and match ggml bit for bit, all parallelized with OpenMP. Its
-output is checked token for token against llama2.c and llama.cpp. There are no dependencies beyond
-the C++ standard library and OpenMP (GoogleTest and Google Benchmark are fetched for tests and
-benchmarks).
+A from-scratch C++20 LLM inference engine for CPUs: hand-written AVX2 kernels, verified token for
+token against llama2.c and llama.cpp.
 
-## Build
+kestrel loads Llama-architecture models from GGUF files (F32, Q8_0, Q4_0 or Q6_K weights) and
+from llama2.c checkpoints, memory-maps the weights, and generates text greedily, by temperature
+and top-p sampling, or as a multi-turn chat. Its only dependencies are the C++ standard library
+and OpenMP.
 
-Requirements: Linux x86-64, CMake 3.25+, Ninja, a C++20 compiler (developed with GCC 13), OpenMP
-(optional). AVX2/FMA kernels are used when the build targets a CPU that has them
-(`-DKESTREL_NATIVE=ON`, the default for Release); otherwise portable scalar code runs.
+## Highlights
 
-```sh
-cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build-release
-ctest --test-dir build-release
-```
+- **131 GFLOP/s single-threaded f32 GEMM**, 89% of the core's 147 GFLOP/s peak, from a packed
+  6x16 AVX2/FMA micro-kernel.
+- **Decode at 79% of measured memory bandwidth**: 46.4 of 58.5 GB/s on TinyLlama 1.1B Q8_0 at
+  6 threads. The Q8_0 matvec kernel alone reaches 92%.
+- **1.19x llama.cpp's single-thread Q8_0 decode** (17.75 vs 14.86 tok/s), with the same
+  arithmetic.
+- **Bit-exact with ggml**: 0 differences from ggml's Q8_0, Q4_0, Q6_K and Q8_K kernels. Batched
+  prefill gives the same logits, bit for bit, as feeding the prompt one token at a time.
+- **161 tests**, passing in four build configurations, two under ASan/UBSan. The golden tests
+  reproduce llama2.c's text byte for byte and llama.cpp's tokens.
 
-| Option | Default | Effect |
-|---|---|---|
-| `KESTREL_NATIVE` | ON for Release | `-march=native` (AVX2, FMA, F16C) |
-| `KESTREL_OPENMP` | ON | multithreaded kernels |
-| `KESTREL_SANITIZE` | ON for Debug | AddressSanitizer + UndefinedBehaviorSanitizer |
+## Example
 
-A Debug build (`-DCMAKE_BUILD_TYPE=Debug`) is unoptimized and sanitized; use Release for anything
-timed.
-
-## Quick start
-
-`tools/download_models.sh` downloads the models into `models/` (gitignored, about 1.8 GB):
-
-- `stories15M.bin` and `tokenizer.bin`, a tiny story model in llama2.c format;
-- `tinyllama-1.1b-chat-v1.0.Q8_0.gguf` and `.Q4_0.gguf`, TinyLlama 1.1B Chat in GGUF Q8_0 and
-  Q4_0.
-
-It also clones and builds the two reference implementations into `tools/ref/` (gitignored, used
-only for verification): llama2.c and llama.cpp (CPU, Release).
-
-```sh
-tools/download_models.sh
-
-# GGUF: the tokenizer comes from the file's metadata
-./build-release/kestrel_cli --model models/tinyllama-1.1b-chat-v1.0.Q8_0.gguf \
-    --prompt "Once upon a time" --steps 40 --threads 6
-
-# llama2.c checkpoint: needs its tokenizer.bin
-./build-release/kestrel_cli --model models/stories15M.bin --tokenizer models/tokenizer.bin \
-    --prompt "Once upon a time" --steps 60
-```
-
-Text streams to stdout as it is generated; speed goes to stderr. TinyLlama, 6 threads:
+TinyLlama 1.1B Chat Q8_0, 6 threads. Text streams to stdout; the timing goes to stderr.
 
 ```text
+$ ./build-release/kestrel_cli --model models/tinyllama-1.1b-chat-v1.0.Q8_0.gguf \
+      --prompt "Once upon a time" --steps 40 --threads 6
 Once upon a time, there was a young woman named Lily. She lived in a small village, surrounded by
 fields and forests. Lily was a kind and gentle person, always looking for
-```
-```text
 prefill: 5 tokens in 0.042 s = 119.77 tok/s
 decode: 35 tokens in 0.809 s = 43.28 tok/s, 47.6 GB/s of weights (1099.4 MB per token)
 ```
 
-`kestrel_cli` options:
+## Quick start
+
+You need Linux x86-64, CMake 3.25+, Ninja, a C++20 compiler (developed with GCC 13) and,
+optionally, OpenMP. Release builds use `-march=native`. Without AVX2/FMA, portable scalar code
+runs.
+
+```sh
+# Build and test
+cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build-release
+ctest --test-dir build-release
+
+# Models into models/ (about 1.8 GB): stories15M (llama2.c format) and
+# TinyLlama 1.1B Chat in Q8_0 and Q4_0. Also builds llama2.c and llama.cpp
+# into tools/ref/, used only for verification.
+tools/download_models.sh
+
+# Generate (GGUF: the tokenizer comes from the file)
+./build-release/kestrel_cli --model models/tinyllama-1.1b-chat-v1.0.Q8_0.gguf \
+    --prompt "Once upon a time" --steps 40 --threads 6
+
+# llama2.c checkpoint, sampled: the same text as llama2.c's  run stories15M.bin -t 1.0 -p 0.9 -s 42
+./build-release/kestrel_cli --model models/stories15M.bin --tokenizer models/tokenizer.bin \
+    --temp 1.0 --top-p 0.9 --seed 42
+```
+
+Chat reads one message per line, keeps the KV cache between turns, and understands `/reset` and
+`/exit`:
+
+```text
+$ ./build-release/kestrel_cli --model models/tinyllama-1.1b-chat-v1.0.Q8_0.gguf --chat \
+      --system "You are a helpful assistant. Keep answers short."
+chat: 2048 positions of context. /reset starts a new conversation, /exit or Ctrl-D quits.
+> What is the capital of France?
+The capital of France is Paris.
+> And what is it famous for? Answer in one sentence.
+France is famous for its cuisine, culture, art, and history.
+```
+
+<details>
+<summary>All <code>kestrel_cli</code> options</summary>
 
 | Flag | Meaning |
 |---|---|
@@ -87,96 +96,141 @@ decode: 35 tokens in 0.809 s = 43.28 tok/s, 47.6 GB/s of weights (1099.4 MB per 
 | `--debug-logits` | print prompt/generated token ids and the top-2 logits of every step to stderr |
 | `--version`, `--help` | |
 
-Generation is greedy (argmax) by default. With `--temp` above 0 it samples exactly as run.c does:
-logits divided by the temperature, softmax, one random draw from run.c's xorshift generator, then
-top-p (nucleus) sampling, or sampling from the whole distribution when top-p is 0 or 1. The same
-`--seed` gives the same text as run.c's `-s` (see verification below). Generation stops after
-`--steps` positions, or when the model generates EOS (llama2.c models also stop at BOS, as run.c
-does). `prefill` times the prompt, up to the first generated token; `decode` counts only the steps
-after it, like llama.cpp's "eval time".
-
-The prompt is processed in batches (`Transformer::prefill`): all its tokens go through each layer
-together, so each weight matrix is read once per batch instead of once per token, with the K/V rows
-of the whole batch written before each token attends to the positions up to its own. The logits
-are bit-identical to feeding the prompt one token at a time (`--batch 1`), which the tests check
-on every model.
-
-The KV cache holds f32 by default, as run.c's does. `--kv-type f16` stores keys and values as fp16
-(46.1 MB instead of 92.3 MB for TinyLlama's 2048 positions); attention converts each row back to
-f32 as it reads it, so the arithmetic after the rounding is unchanged. With `--debug-logits` the
-cache type and size are printed to stderr.
-
-```sh
-# sampled, reproducible: the same text as llama2.c's  run stories15M.bin -t 1.0 -p 0.9 -s 42
-./build-release/kestrel_cli --model models/stories15M.bin --tokenizer models/tokenizer.bin \
-    --temp 1.0 --top-p 0.9 --seed 42
-```
-
-### Chat
-
-`--chat` reads one message per line from stdin and streams each reply. The conversation's KV cache
-is kept between turns, so each turn processes only its new tokens. `/reset` starts a new
-conversation and `/exit` (or Ctrl-D) quits. When the context is full, kestrel says so: a reply that
-fills it is cut off, and a message that no longer fits is refused until `/reset`. (`--ctx` sets
-the context size.)
-
-```text
-$ ./build-release/kestrel_cli --model models/tinyllama-1.1b-chat-v1.0.Q8_0.gguf --chat \
-      --system "You are a helpful assistant. Keep answers short."
-chat: 2048 positions of context. /reset starts a new conversation, /exit or Ctrl-D quits.
-> What is the capital of France?
-The capital of France is Paris.
-> And what is it famous for? Answer in one sentence.
-France is famous for its cuisine, culture, art, and history.
-> /reset
-(new conversation)
-> What did I ask you before?
-I don't have access to your previous conversation with me. Please provide me with the conversation you want to ask me about.
-```
-
-The chat template is read from the GGUF metadata (`tokenizer.chat_template`). kestrel has no Jinja
-engine: it recognizes TinyLlama's Zephyr-style template and implements it directly, inserting
-`</s>` as the EOS token id rather than parsing it from text, and refuses other templates with an
-error.
-
-Other tools: `build-release/gguf_dump FILE [--all]` prints a GGUF file's metadata and tensor table;
+`prefill` times the prompt up to the first generated token. `decode` counts only the steps after
+it, like llama.cpp's "eval time". Build options: `KESTREL_NATIVE` (`-march=native`, on for
+Release), `KESTREL_OPENMP` (on), `KESTREL_SANITIZE` (ASan + UBSan, on for Debug). Other tools:
+`build-release/gguf_dump FILE [--all]` prints a GGUF file's metadata and tensors, and
 `build-release/bench/kestrel_bench` runs the kernel benchmarks.
 
-## How correctness is verified
+</details>
 
-kestrel's output is checked token for token against llama2.c (stories15M, greedy and seeded
-sampling) and llama.cpp (TinyLlama Q8_0 and Q4_0, including the two near-ties where they part),
-its quantized kernels match ggml bit for bit, and batched prefill matches token-by-token prefill
-bit for bit. All 161 tests pass in four build configurations, two of them sanitized. The full
-account is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#verification).
+## How it works
 
-## Performance
+The [architecture document](docs/ARCHITECTURE.md) covers the forward pass, batched prefill, each
+kernel, and the full verification record.
 
-Benchmarks, against memory bandwidth and against llama.cpp, are in
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#performance); raw results and commands are in
-[docs/bench/](docs/bench/).
+## Results
 
-## Architecture
+TinyLlama 1.1B against llama.cpp (commit 279ba5e, `llama-bench`, stock settings), in tokens per
+second, median of 5 interleaved rounds. Machine: Intel Core i5-13450HX laptop (6 P-cores + 4
+E-cores), WSL2, GCC 13.3. Memory bandwidth ceiling: 58.5 GB/s, measured.
 
-Source layout, the forward pass, batched prefill, and how each kernel works:
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+**Decode** (64 tokens):
+
+| Model | Threads | kestrel | llama.cpp | kestrel / llama.cpp | kestrel GB/s (% of ceiling) |
+|---|---|---|---|---|---|
+| Q8_0 | 1 | 17.75 | 14.86 | **1.19** | 19.5 (33%) |
+| Q8_0 | 6 | 42.20 | 46.11 | 0.92 | 46.4 (79%) |
+| Q4_0 | 1 | 17.33 | 24.07 | 0.72 | 10.4 (18%) |
+| Q4_0 | 6 | 60.07 | 77.22 | 0.78 | 36.0 (62%) |
+
+**Prefill** (128-token prompt):
+
+| Model | Threads | kestrel batched | kestrel token by token | llama.cpp | kestrel / llama.cpp |
+|---|---|---|---|---|---|
+| Q8_0 | 1 | 39.0 | 17.8 | 56.0 | 0.70 |
+| Q8_0 | 6 | 127.0 | 42.5 | 177.4 | 0.72 |
+| Q4_0 | 1 | 36.8 | 17.2 | 76.3 | 0.48 |
+| Q4_0 | 6 | 119.2 | 59.1 | 267.2 | 0.45 |
+
+Noise: one laptop under WSL2 with an unpinned clock; 6-thread results swing by 10-20% between
+runs.
+
+llama.cpp wins on Q4_0 and on prefill with repacked layouts and GEMM kernels that round in a
+different order. kestrel keeps ggml's `vec_dot` order to stay bit-exact (see
+[design decisions](#design-decisions)). The analysis, the f32 GEMM and matvec-vs-bandwidth
+progressions, and every raw run are in [ARCHITECTURE.md](docs/ARCHITECTURE.md#performance) and
+[docs/bench/](docs/bench/); these tables come from [11-final.txt](docs/bench/11-final.txt).
+
+## Correctness
+
+kestrel is checked against reference implementations, built locally by
+`tools/download_models.sh`, not only against itself:
+
+- **llama2.c, byte-identical.** On stories15M, kestrel's greedy text equals Karpathy's `run.c` for
+  every golden prompt at 1, 6 and 16 threads. Seeded sampling (`-t 1.0 -p 0.9 -s 42`) gives the
+  same 688 bytes, because the sampler is a port of run.c's in the same float operation order.
+- **llama.cpp, token-identical.** TinyLlama Q8_0 produces exactly llama.cpp's 64 greedy tokens
+  when llama.cpp's KV cache is F32. Q4_0 matches the first 41 tokens. The tokenizer and
+  chat-template token ids match llama-tokenize's.
+- **Near-ties explain where they part.** At Q8_0 step 31, stock llama.cpp (F16 KV cache) picks
+  " girl" over " person" by a margin of 0.0156 logits, and kestrel picks " person". At Q4_0
+  step 41, llama.cpp's own margin is 0.0155. The weight kernels agree bit for bit, so the gap
+  comes from the f32 elementwise ops (RMSNorm, RoPE, softmax, SiLU). They round differently from
+  ggml's and move the top logit by about 0.02 in the median, more than these margins.
+- **ggml kernels, bit-exact.** A local program linked against llama.cpp's `libggml-cpu` found 0
+  bit differences in Q8_0, Q4_0, Q6_K and Q8_K quantization, dequantization, dot products and
+  matvecs (millions of values, tens of thousands of rows). Q8_K matched ties only once
+  `-ffp-contract=off` was set.
+- **Prefill, bit-identical.** Tests check that batched prefill's logits equal token-by-token
+  prefill's on stories15M, TinyLlama Q8_0 and TinyLlama Q4_0.
+- **Sanitizers.** All 161 tests pass in Debug + ASan/UBSan (scalar and AVX2 paths), Release native
+  and Release without OpenMP. CI runs three of these on every push, plus clang-format.
+
+The full record, with the logit tables, is in
+[ARCHITECTURE.md](docs/ARCHITECTURE.md#verification).
+
+## Design decisions
+
+**Memory-mapped `[out, in]` weights, multiplied as row dot products.**
+- *Why:* both file formats store matrices `[out, in]`, so nothing is copied or transposed and
+  loading is near-instant. Each output is one contiguous dot product: there is no reduction
+  across threads, and results do not depend on the thread count. Row-dot matvec reached 91-98% of
+  the bandwidth ceiling, where a column-chunked GEMV reached 72%.
+- *Trade-off:* the kernels must read the file's layout as it is. kestrel cannot interleave rows
+  into a kernel-friendly layout the way llama.cpp repacks Q4_0.
+
+**Quantize activations, as ggml does.**
+- *Why:* a Q8_0 or Q4_0 matrix multiplies the Q8_0 version of its input, and a Q6_K matrix the
+  Q8_K version, so the inner loop is an integer dot product. Each input is quantized once (2.6 µs
+  for 2048 values) and shared by every matrix that reads it: q/k/v, gate/up.
+- *Trade-off:* the products are those of 8-bit activations, not exact f32. This is llama.cpp's
+  arithmetic, which is what makes token-for-token comparison possible.
+
+**Bit-exact over fastest.**
+- *Why:* when kestrel and llama.cpp disagree, the cause can be traced to a specific operation
+  rather than lost in kernel rounding. Batched prefill keeps the single-token order, so logits do
+  not depend on the batch size, and the golden tests cover prompt processing too.
+- *Trade-off:*
+  - A second accumulator (+3-4%) was rejected.
+  - Q4_0 decode is 0.72-0.78x llama.cpp, which uses a repacked layout with different rounding.
+  - Prefill is 0.45-0.72x llama.cpp, whose GEMM kernels accumulate in another order.
+
+**Dynamic scheduling for hybrid P/E cores.**
+- *Why:* this CPU mixes P- and E-cores, and WSL2 does not pin threads. With equal static shares
+  the slowest thread sets the finish time. Matvec rows go out in 64-row chunks and GEMM tiles one
+  at a time, so fast cores take more. For the matvec that was 7-10% faster at 6 threads than static
+  shares.
+- *Trade-off:* one atomic per chunk. TinyLlama's 256-row K/V projections are only 4 chunks, so 2
+  of 6 threads idle there. Matvecs below 32K multiply-adds stay on one thread, because waking the
+  workers costs more than the work.
+
+**Reuse packing buffers.**
+- *Why:* the GEMM's packing buffers are thread-local and grow-only. Allocating them per call made
+  a single-threaded N=512 matmul 18% slower (111 vs 136 GFLOP/s): glibc returned the memory to
+  the OS, and each call paid for page faults again. Nothing is allocated in the decode loop either.
+- *Trade-off:* the memory stays allocated until the calling thread exits: up to about 4 MiB for B
+  plus M KiB for A.
 
 ## Limitations and roadmap
 
-- **Other quantizations.** F32, Q8_0, Q4_0 and Q6_K weight matrices only (Q6_K exactly as far
-  as TinyLlama Q4_0's output layer needs it); F16 matrices and the other K-quants are refused
-  with a clear error. The Q6_K matvec is one row at a time, without the multi-row treatment.
-- **f32 operations differ from ggml in the last bits.** The quantized kernels match ggml exactly;
-  RMSNorm, RoPE, softmax and SiLU do not, which decides near-ties such as Q4_0's step 41.
-- **Prefill speed.** Batched prefill keeps ggml's per-block dot-product order so that it is
-  bit-identical to token-by-token, and reaches 45-72% of llama.cpp's prompt speed. A GEMM-style
-  kernel (more tokens per loaded block, or the packed f32 matmul on dequantized tiles) would be
-  faster but would change the rounding, so the logits would then depend on the batch size.
-- **Q4_0 decode.** Compute-bound on nibble unpacking at 1 thread (0.72x llama.cpp).
-- **Sampling.** Temperature and top-p (as llama2.c); no top-k, min-p or repetition penalty.
-- **Chat templates.** Only TinyLlama's Zephyr-style template is recognized; there is no Jinja
-  engine. Outside chat mode, special-token text in a prompt is not parsed.
-- Llama architecture only; Linux x86-64 only; AVX2 for speed.
+- **Formats.** Only F32, Q8_0, Q4_0 and Q6_K weight matrices are supported. Q6_K is supported only
+  as far as TinyLlama Q4_0's output layer needs it. F16 matrices and the other K-quants are
+  refused with a clear error.
+- **Q4_0 decode is compute-bound on nibble unpacking** at 1 thread: 0.72x llama.cpp, no faster
+  than Q8_0 while reading 45% fewer bytes. A faster unpack that keeps ggml's order is the next
+  kernel to try.
+- **Prefill reaches 45-72% of llama.cpp.** A GEMM-style kernel would be faster, but it would
+  change the rounding and make logits depend on the batch size. An opt-in fast path is possible;
+  it is not built.
+- **f32 ops differ from ggml in the last bits.** This decides near-ties such as Q4_0's step 41.
+- **The Q6_K matvec is one row at a time**, without the multi-row and prefetch treatment.
+- **Sampling and chat.** Sampling offers temperature and top-p only, with no top-k, min-p or
+  repetition penalty. Chat recognizes only TinyLlama's Zephyr-style template, since there is no
+  Jinja engine. Outside chat, special-token text in a prompt is not parsed.
+- **Platform.** Llama architecture only, Linux x86-64 only, and AVX2 is needed for speed.
+- **Benchmarks.** Results come from one laptop under WSL2, with no pinned clock and no other CPUs
+  measured.
 
 ## License
 

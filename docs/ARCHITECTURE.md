@@ -177,8 +177,8 @@ does not use it, because quantized prefill uses the bit-exact batched kernels ab
   This differs from the textbook BLIS nest, which packs one A block per ic inside the jc/pc loops:
   with tiles split across threads, that would repack the same A block up to N / 16 times per K
   block.
-- **Packing buffers are thread-local and grow-only.** Allocating them per call cost about 20% at
-  N = 512 (111 vs 136 GFLOP/s, [05](bench/05-2d-split-gemv.txt) vs
+- **Packing buffers are thread-local and grow-only.** Allocating them per call made a
+  single-threaded N = 512 matmul 18% slower (111 vs 136 GFLOP/s, [05](bench/05-2d-split-gemv.txt) vs
   [06](bench/06-regression.txt)), because glibc returns large blocks to the OS and each fresh
   allocation paid for page faults.
 
