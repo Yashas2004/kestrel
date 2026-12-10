@@ -12,6 +12,7 @@
 #include "kestrel/model.hpp"
 #include "kestrel/threading.hpp"
 #include "kestrel/tokenizer.hpp"
+#include "prefill_check.hpp"
 
 using kestrel::Model;
 using kestrel::Tokenizer;
@@ -132,6 +133,27 @@ TEST_F(Stories15MTest, SampledGenerationMatchesLlama2c) {
         Transformer transformer(model);
         kestrel::Sampler sampler(model.config().vocab_size, c.temperature, c.top_p, c.seed);
         EXPECT_EQ(kestrel::generate(transformer, prompt_tokens, c.steps, sampler), c.tokens);
+    }
+}
+
+// stories15M (f32 weights, one matvec per token inside prefill): every
+// golden prompt plus 64 generated-length positions, as one batch, split, and
+// in batches of 5, then 8 decode steps.
+TEST_F(Stories15MTest, PrefillMatchesForwardBitForBit) {
+    const Model model(kt::kModelPath);
+    const Tokenizer tokenizer(kt::kTokenizerPath, model.config().vocab_size);
+    for (const auto& c : kt::load_golden()) {
+        SCOPED_TRACE(c.prompt);
+        // A long enough prompt: the golden case's full token sequence.
+        const std::vector<int>& tokens = c.tokens;
+        for (std::size_t max_batch : {Transformer::kDefaultMaxBatch, std::size_t{5}}) {
+            for (std::size_t split : {std::size_t{0}, tokens.size() / 2}) {
+                Transformer reference(model);
+                Transformer batched(model);
+                batched.set_max_batch(max_batch);
+                kt::expect_prefill_matches_forward(reference, batched, tokens, split, 8);
+            }
+        }
     }
 }
 

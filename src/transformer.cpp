@@ -118,6 +118,182 @@ void Transformer::matvec(const Matrix& w, const Activation& x, float* y) {
     }
 }
 
+Transformer::Activation Transformer::prepare_batch(const float* x, std::size_t cols,
+                                                   std::size_t n_tokens,
+                                                   std::initializer_list<const Matrix*> consumers) {
+    bool need_q8_0 = false;
+    bool need_q8_K = false;
+    for (const Matrix* m : consumers) {
+        need_q8_0 = need_q8_0 || m->type == WeightType::Q8_0 || m->type == WeightType::Q4_0;
+        need_q8_K = need_q8_K || m->type == WeightType::Q6_K;
+    }
+    Activation a;
+    a.values = x;
+    // Row by row, exactly as prepare() quantizes a single token.
+    if (need_q8_0) {
+        const std::size_t blocks = cols / kQ8_0BlockValues;
+        for (std::size_t t = 0; t < n_tokens; ++t) {
+            ops::quantize_row_q8_0(x + t * cols, batch_q8_0_.data() + t * blocks, cols);
+        }
+        a.q8_0 = batch_q8_0_.data();
+    }
+    if (need_q8_K) {
+        const std::size_t blocks = cols / kQK_K;
+        for (std::size_t t = 0; t < n_tokens; ++t) {
+            ops::quantize_row_q8_K(x + t * cols, batch_q8_K_.data() + t * blocks, cols);
+        }
+        a.q8_K = batch_q8_K_.data();
+    }
+    return a;
+}
+
+void Transformer::matmul(const Matrix& w, const Activation& x, std::size_t n_tokens, float* y) {
+    switch (w.type) {
+        case WeightType::Q8_0:
+            ops::matmul_q8_0(w.q8_0(), x.q8_0, y, w.rows, w.cols, n_tokens);
+            return;
+        case WeightType::Q4_0:
+            ops::matmul_q4_0(w.q4_0(), x.q8_0, y, w.rows, w.cols, n_tokens);
+            return;
+        case WeightType::F32:
+            // One matvec per token (no batched f32 kernel with the matvec's
+            // summation order; f32 models here are tiny).
+            for (std::size_t t = 0; t < n_tokens; ++t) {
+                ops::matvec(w.f32(), x.values + t * w.cols, y + t * w.rows, w.rows, w.cols);
+            }
+            return;
+        case WeightType::Q6_K:
+            // Likewise: Q6_K only appears as TinyLlama Q4_0's output matrix,
+            // which prefill multiplies for the last token only.
+            for (std::size_t t = 0; t < n_tokens; ++t) {
+                ops::matvec_q6_K(w.q6_K(), x.q8_K + t * (w.cols / kQK_K), y + t * w.rows, w.rows,
+                                 w.cols);
+            }
+            return;
+    }
+}
+
+void Transformer::reserve_batch(std::size_t n) {
+    if (n <= batch_capacity_) {
+        return;
+    }
+    const ModelConfig& c = config_;
+    batch_x_.resize(n * c.dim);
+    batch_xb_.resize(n * c.dim);
+    batch_q_.resize(n * c.dim);
+    batch_k_.resize(n * c.kv_dim());
+    batch_v_.resize(n * c.kv_dim());
+    batch_att_.resize(n * c.dim);
+    batch_hb_.resize(n * c.hidden_dim);
+    batch_hb2_.resize(n * c.hidden_dim);
+    const std::size_t widest = std::max(c.dim, c.hidden_dim);
+    batch_q8_0_.resize(n * (widest / kQ8_0BlockValues));
+    batch_q8_K_.resize(n * (widest / kQK_K));
+    batch_capacity_ = n;
+}
+
+const float* Transformer::prefill(const int* tokens, std::size_t n, std::size_t pos) {
+    const ModelConfig& c = config_;
+    if (n == 0) {
+        throw std::invalid_argument("Transformer::prefill: no tokens");
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+        if (tokens[i] < 0 || static_cast<std::size_t>(tokens[i]) >= c.vocab_size) {
+            throw std::out_of_range("Transformer::prefill: token " + std::to_string(tokens[i]) +
+                                    " outside vocabulary of " + std::to_string(c.vocab_size));
+        }
+    }
+    if (pos + n > c.seq_len) {
+        throw std::out_of_range("Transformer::prefill: positions " + std::to_string(pos) + ".." +
+                                std::to_string(pos + n - 1) + " past the KV cache size " +
+                                std::to_string(c.seq_len));
+    }
+    for (std::size_t start = 0; start < n; start += max_batch_) {
+        const std::size_t count = std::min(max_batch_, n - start);
+        const bool last = start + count == n;
+        if (count == 1) {
+            forward(tokens[start], pos + start);
+        } else {
+            prefill_batch(tokens + start, count, pos + start, last);
+        }
+    }
+    return logits_.data();
+}
+
+void Transformer::prefill_batch(const int* tokens, std::size_t n, std::size_t pos, bool logits) {
+    const ModelConfig& c = config_;
+    const std::size_t dim = c.dim;
+    const std::size_t kv_dim = c.kv_dim();
+    const std::size_t hidden = c.hidden_dim;
+    reserve_batch(n);
+    float* x = batch_x_.data();
+    float* xb = batch_xb_.data();
+
+    // Every step below is forward()'s, applied to each token's row; only the
+    // weight matrices see all rows at once (matmul).
+    for (std::size_t t = 0; t < n; ++t) {
+        weights_.token_embedding.row(static_cast<std::size_t>(tokens[t]), x + t * dim);
+    }
+
+    for (std::size_t l = 0; l < c.n_layers; ++l) {
+        const LayerMatrices& w = weights_.layers[l];
+
+        // Attention block.
+        for (std::size_t t = 0; t < n; ++t) {
+            ops::rmsnorm(x + t * dim, w.attn_norm, xb + t * dim, dim, c.norm_eps);
+        }
+        const Activation normed = prepare_batch(xb, dim, n, {&w.wq, &w.wk, &w.wv});
+        matmul(w.wq, normed, n, batch_q_.data());
+        matmul(w.wk, normed, n, batch_k_.data());
+        matmul(w.wv, normed, n, batch_v_.data());
+        // RoPE and the cache writes for every token first, so that the
+        // whole batch's keys and values are in place...
+        for (std::size_t t = 0; t < n; ++t) {
+            std::copy_n(batch_q_.data() + t * dim, dim, q_.data());
+            std::copy_n(batch_k_.data() + t * kv_dim, kv_dim, k_.data());
+            std::copy_n(batch_v_.data() + t * kv_dim, kv_dim, v_.data());
+            ops::rope(q_, pos + t, c.head_dim(), c.rope_theta);
+            ops::rope(k_, pos + t, c.head_dim(), c.rope_theta);
+            cache_.write(l, pos + t, k_, v_);
+            std::copy_n(q_.data(), dim, batch_q_.data() + t * dim);
+        }
+        // ...then each query attends to the positions up to its own.
+        for (std::size_t t = 0; t < n; ++t) {
+            std::copy_n(batch_q_.data() + t * dim, dim, q_.data());
+            ops::attention(q_, cache_, l, pos + t, c.n_kv_heads, attn_out_);
+            std::copy_n(attn_out_.data(), dim, batch_att_.data() + t * dim);
+        }
+        matmul(w.wo, prepare_batch(batch_att_.data(), dim, n, {&w.wo}), n, xb);
+        for (std::size_t t = 0; t < n; ++t) {
+            ops::add(x + t * dim, xb + t * dim, x + t * dim, dim);
+        }
+
+        // Feed-forward block.
+        for (std::size_t t = 0; t < n; ++t) {
+            ops::rmsnorm(x + t * dim, w.ffn_norm, xb + t * dim, dim, c.norm_eps);
+        }
+        const Activation ffn_in = prepare_batch(xb, dim, n, {&w.w_gate, &w.w_up});
+        matmul(w.w_gate, ffn_in, n, batch_hb_.data());
+        matmul(w.w_up, ffn_in, n, batch_hb2_.data());
+        for (std::size_t t = 0; t < n; ++t) {
+            ops::swiglu(batch_hb_.data() + t * hidden, batch_hb2_.data() + t * hidden,
+                        batch_hb_.data() + t * hidden, hidden);
+        }
+        matmul(w.w_down, prepare_batch(batch_hb_.data(), hidden, n, {&w.w_down}), n, xb);
+        for (std::size_t t = 0; t < n; ++t) {
+            ops::add(x + t * dim, xb + t * dim, x + t * dim, dim);
+        }
+    }
+
+    if (logits) {
+        // Only the last token's logits are needed, as forward() makes them.
+        float* last = x_.data();
+        std::copy_n(x + (n - 1) * dim, dim, last);
+        ops::rmsnorm(last, weights_.output_norm, last, dim, c.norm_eps);
+        matvec(weights_.output, prepare(last, dim, {&weights_.output}), logits_.data());
+    }
+}
+
 const float* Transformer::forward(int token, std::size_t pos) {
     const ModelConfig& c = config_;
     if (token < 0 || static_cast<std::size_t>(token) >= c.vocab_size) {
@@ -200,10 +376,18 @@ std::vector<int> generate(Transformer& transformer, const std::vector<int>& prom
         steps = seq_len;
     }
 
+    // The prompt positions (as many as `steps` allows) in one prefill(); its
+    // logits are those of the last prompt token, the only prompt position
+    // whose logits are sampled from.
+    const std::size_t prefilled = std::min(prompt_tokens.size(), steps);
+    const float* logits = transformer.prefill(prompt_tokens.data(), prefilled, 0);
+
     std::vector<int> tokens{prompt_tokens[0]};
     int token = prompt_tokens[0];
     for (std::size_t pos = 0; pos < steps; ++pos) {
-        const float* logits = transformer.forward(token, pos);
+        if (pos >= prefilled) {
+            logits = transformer.forward(token, pos);
+        }
         const bool in_prompt = pos + 1 < prompt_tokens.size();
         const int next = in_prompt ? prompt_tokens[pos + 1] : sampler.sample(logits);
         tokens.push_back(next);

@@ -109,11 +109,8 @@ ChatSession::Reply ChatSession::send(const std::string& message, std::size_t max
                                " are left; /reset starts a new conversation");
     }
 
-    const float* logits = nullptr;
-    for (const int token : input) {
-        logits = transformer_.forward(token, position_);
-        ++position_;
-    }
+    const float* logits = transformer_.prefill(input.data(), input.size(), position_);
+    position_ += input.size();
     started_ = true;
     pending_.clear();
 

@@ -18,6 +18,7 @@
 #include "kestrel/threading.hpp"
 #include "kestrel/tokenizer.hpp"
 #include "kestrel/transformer.hpp"
+#include "prefill_check.hpp"
 
 namespace {
 
@@ -33,7 +34,7 @@ using kt::GgufBuilder;
 
 // A small Llama in GGUF form. Matrices hold random values, stored as F32,
 // as Q8_0, or as F32 copies of what the Q8_0 version dequantizes to.
-enum class Storage { F32, Q8_0, DequantizedF32 };
+enum class Storage { F32, Q8_0, DequantizedF32, Q4_0 };
 
 struct TinyLlama {
     std::size_t dim = 64;
@@ -125,6 +126,10 @@ struct TinyLlama {
             b.tensor(name, GgmlType::F32, {cols, rows}, floats(values));
             return;
         }
+        if (storage == Storage::Q4_0) {
+            b.tensor(name, GgmlType::Q4_0, {cols, rows}, q4_0_bytes(values));
+            return;
+        }
         std::vector<BlockQ8_0> blocks(values.size() / kQ8_0BlockValues);
         kestrel::ops::quantize_row_q8_0(values.data(), blocks.data(), values.size());
         if (storage == Storage::DequantizedF32) {
@@ -155,6 +160,31 @@ struct TinyLlama {
             return;
         }
         b.tensor(name, GgmlType::F32, {dim}, floats(values));
+    }
+
+    // Q4_0 blocks for test data: d = amax / 7, q = round(v / d) + 8 clamped
+    // to [0, 15] (any valid blocks do; this is not ggml's quantizer).
+    static std::string q4_0_bytes(const std::vector<float>& values) {
+        std::string out;
+        for (std::size_t start = 0; start < values.size(); start += 32) {
+            float amax = 0.0f;
+            for (std::size_t i = 0; i < 32; ++i) {
+                amax = std::max(amax, std::fabs(values[start + i]));
+            }
+            const float d = amax / 7.0f;
+            kestrel::BlockQ4_0 block{};
+            block.d = kestrel::fp32_to_fp16(d);
+            for (std::size_t j = 0; j < 16; ++j) {
+                const auto quant = [&](float v) {
+                    const int q = d == 0.0f ? 8 : static_cast<int>(std::lround(v / d)) + 8;
+                    return static_cast<std::uint8_t>(std::clamp(q, 0, 15));
+                };
+                block.qs[j] = static_cast<std::uint8_t>(quant(values[start + j]) |
+                                                        (quant(values[start + j + 16]) << 4));
+            }
+            out.append(reinterpret_cast<const char*>(&block), sizeof(block));
+        }
+        return out;
     }
 
     static std::string floats(const std::vector<float>& values) {
@@ -279,6 +309,39 @@ TEST(GgufModel, Q8_0ForwardTracksF32OnDequantizedWeights) {
         }
         EXPECT_LT(std::sqrt(difference / magnitude), 0.2) << "pos " << pos;
     }
+}
+
+// prefill() against forward() on small models of every storage type the
+// spec builds (F32, Q8_0, Q4_0): one batch, a batch split across two calls,
+// and batches of 3 (so one prefill() call runs several batches, the last a
+// single token). These run in every build, models/ or not.
+TEST(GgufModel, PrefillMatchesForwardBitForBit) {
+    const std::vector<int> tokens = {1, 7, 3, 3, 9, 0, 4, 4, 2, 8};
+    for (Storage storage : {Storage::F32, Storage::Q8_0, Storage::Q4_0}) {
+        TinyLlama spec;
+        spec.storage = storage;
+        const GgufModel model(write_model("prefill.gguf", spec));
+        for (std::size_t max_batch : {Transformer::kDefaultMaxBatch, std::size_t{3}}) {
+            for (std::size_t split : {std::size_t{0}, std::size_t{4}}) {
+                SCOPED_TRACE("storage " + std::to_string(static_cast<int>(storage)));
+                Transformer reference(model.config(), model.weights());
+                Transformer batched(model.config(), model.weights());
+                batched.set_max_batch(max_batch);
+                kt::expect_prefill_matches_forward(reference, batched, tokens, split, 4);
+            }
+        }
+    }
+}
+
+TEST(GgufModel, PrefillRejectsBadInputBeforeAnyWork) {
+    const GgufModel model(write_model("prefill_bad.gguf", TinyLlama{}));
+    Transformer transformer(model.config(), model.weights(), 8);
+    const std::vector<int> bad_token = {1, 2, 10};  // vocab is 10
+    EXPECT_THROW(transformer.prefill(bad_token.data(), bad_token.size(), 0), std::out_of_range);
+    const std::vector<int> tokens = {1, 2, 3};
+    EXPECT_THROW(transformer.prefill(tokens.data(), 3, 6), std::out_of_range);  // 6..8 of 8
+    EXPECT_THROW(transformer.prefill(tokens.data(), 0, 0), std::invalid_argument);
+    EXPECT_NO_THROW(transformer.prefill(tokens.data(), 3, 5));  // positions 5..7
 }
 
 TEST(GgufModel, ContextSizeLimitsPositions) {
@@ -447,6 +510,38 @@ TEST_F(TinyLlamaQ4_0Test, GreedyGenerationMatchesLlamaCpp) {
         EXPECT_EQ(tokens, expected);
     }
     kestrel::set_num_threads(saved_threads);
+}
+
+// Bit-identical prefill on the real models: an 87-token prompt as one batch
+// and in batches of 32, then 4 decode steps.
+void expect_real_model_prefill_matches(const std::string& path) {
+    if (!kestrel::ops::q8_0_uses_avx2()) {
+        GTEST_SKIP() << "needs an AVX2 build (100 unoptimized scalar forward() calls otherwise)";
+    }
+    const GgufModel model(path);
+    const kestrel::Tokenizer tokenizer(model.file());
+    const std::vector<int> tokens = tokenizer.encode(
+        "The history of the city begins in the twelfth century, when a small settlement grew up "
+        "around a river crossing. Merchants arrived from the coast, and within a hundred years the "
+        "town had a market, two churches, a stone bridge and a charter from the king. Its walls "
+        "were built in the fourteenth century and still stand on the north side, where the old "
+        "road leaves for the hills.",
+        true, false);
+    ASSERT_GE(tokens.size(), 80u);
+    for (std::size_t max_batch : {Transformer::kDefaultMaxBatch, std::size_t{32}}) {
+        Transformer reference(model.config(), model.weights(), 256);
+        Transformer batched(model.config(), model.weights(), 256);
+        batched.set_max_batch(max_batch);
+        kt::expect_prefill_matches_forward(reference, batched, tokens, 0, 4);
+    }
+}
+
+TEST_F(TinyLlamaTest, PrefillMatchesForwardBitForBit) {
+    expect_real_model_prefill_matches(kt::kTinyLlamaPath);
+}
+
+TEST_F(TinyLlamaQ4_0Test, PrefillMatchesForwardBitForBit) {
+    expect_real_model_prefill_matches(kt::kTinyLlamaQ4_0Path);
 }
 
 }  // namespace

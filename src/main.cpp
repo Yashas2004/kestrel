@@ -8,10 +8,10 @@
 //   kestrel_cli --model models/tinyllama-1.1b-chat-v1.0.Q8_0.gguf --chat
 //
 // Generates greedily, or samples with --temp/--top-p/--seed exactly as run.c
-// does, streaming text to stdout as each token is chosen. At
-// the end it prints to stderr the achieved tokens/second timed from the
-// first token on (like llama2.c's run.c), and decode-only speed: the
-// forward() calls after the prompt, like llama.cpp's "eval time".
+// does, streaming text to stdout as each token is chosen. The prompt is
+// processed in batches (Transformer::prefill). At the end it prints to stderr
+// the prompt's prefill speed and decode-only speed: the forward() calls
+// after the prompt, like llama.cpp's "eval time".
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -57,6 +57,8 @@ void print_usage(std::FILE* out) {
                  "  --threads N       threads for matvec and attention (default: all)\n"
                  "  --kv-type T       KV cache element type: f32 (default) or f16 (half\n"
                  "                    the memory; llama.cpp's default)\n"
+                 "  --batch N         prompt tokens processed together (default %zu;\n"
+                 "                    1: one at a time; same logits either way)\n"
                  "  --temp T          sampling temperature (default 0: greedy argmax)\n"
                  "  --top-p P         nucleus sampling threshold in [0, 1] (default 0.9;\n"
                  "                    0 or 1 samples from the whole distribution)\n"
@@ -69,7 +71,7 @@ void print_usage(std::FILE* out) {
                  "                    generated step, to stderr\n"
                  "  --version         print the version and exit\n",
                  static_cast<int>(kestrel::version().size()), kestrel::version().data(),
-                 kDefaultCtx);
+                 kDefaultCtx, kestrel::Transformer::kDefaultMaxBatch);
 }
 
 struct Options {
@@ -79,6 +81,7 @@ struct Options {
     long steps = 256;
     long ctx = 0;      // 0: default
     long threads = 0;  // 0: leave the default
+    long batch = 0;    // 0: Transformer::kDefaultMaxBatch
     float temperature = 0.0f;
     float top_p = 0.9f;
     unsigned long long seed = 0;  // 0: the current time, as run.c
@@ -149,6 +152,11 @@ bool parse_args(int argc, char** argv, Options& options) {
             }
         } else if (arg == "--threads") {
             options.threads = parse_count("--threads", value);
+        } else if (arg == "--batch") {
+            options.batch = parse_count("--batch", value);
+            if (options.batch == 0) {
+                throw std::invalid_argument("--batch must be at least 1");
+            }
         } else if (arg == "--kv-type") {
             const std::string_view type = value;
             if (type == "f32") {
@@ -310,6 +318,9 @@ int main(int argc, char** argv) {
         }
         const std::size_t bytes_per_token = kestrel::bytes_per_token(weights);
         kestrel::Transformer transformer(config, std::move(weights), ctx, options.kv_type);
+        if (options.batch > 0) {
+            transformer.set_max_batch(static_cast<std::size_t>(options.batch));
+        }
 
         const std::vector<int> prompt_tokens = tokenizer->encode(options.prompt, true, false);
         if (options.debug_logits) {
@@ -320,7 +331,6 @@ int main(int argc, char** argv) {
         }
 
         using Clock = std::chrono::steady_clock;
-        Clock::time_point first_token_time{};
         Clock::time_point decode_start{};
         std::size_t position = 0;  // of the token just chosen, minus one
         std::vector<int> generated;
@@ -340,6 +350,7 @@ int main(int argc, char** argv) {
             return 0;
         }
 
+        const Clock::time_point start = Clock::now();
         const std::vector<int> tokens = kestrel::generate(
             transformer, prompt_tokens, static_cast<std::size_t>(options.steps), sampler,
             [&](int prev, int next) {
@@ -349,11 +360,8 @@ int main(int argc, char** argv) {
                     std::fflush(stdout);
                 }
                 const Clock::time_point now = Clock::now();
-                if (position == 0) {
-                    first_token_time = now;
-                }
-                // The forward() at the last prompt position produces the
-                // first generated token: decode timing starts after it.
+                // The prefill of the prompt produces the first generated
+                // token: decode timing starts after it.
                 const bool is_generated = position + 1 >= prompt_tokens.size();
                 if (is_generated) {
                     if (generated.empty()) {
@@ -385,11 +393,13 @@ int main(int argc, char** argv) {
             }
         }
 
-        const std::size_t forward_calls = tokens.size() - 1;
-        if (forward_calls > 1) {
-            const double seconds = std::chrono::duration<double>(end - first_token_time).count();
-            std::fprintf(stderr, "achieved tok/s: %f\n",
-                         static_cast<double>(forward_calls - 1) / seconds);
+        // Prefill: the prompt positions run, up to the first generated token.
+        const std::size_t prefilled = std::min(prompt_tokens.size(), tokens.size() - 1);
+        if (prefilled > 1) {
+            const Clock::time_point prefill_end = generated.empty() ? end : decode_start;
+            const double seconds = std::chrono::duration<double>(prefill_end - start).count();
+            std::fprintf(stderr, "prefill: %zu tokens in %.3f s = %.2f tok/s\n", prefilled, seconds,
+                         static_cast<double>(prefilled) / seconds);
         }
         if (generated.size() > 1) {
             const double seconds = std::chrono::duration<double>(end - decode_start).count();

@@ -63,8 +63,8 @@ Once upon a time, there was a young woman named Lily. She lived in a small villa
 fields and forests. Lily was a kind and gentle person, always looking for
 ```
 ```text
-achieved tok/s: 38.933611
-decode: 35 tokens in 0.899 s = 38.94 tok/s, 42.8 GB/s of weights (1099.4 MB per token)
+prefill: 5 tokens in 0.042 s = 119.77 tok/s
+decode: 35 tokens in 0.809 s = 43.28 tok/s, 47.6 GB/s of weights (1099.4 MB per token)
 ```
 
 `kestrel_cli` options:
@@ -78,6 +78,7 @@ decode: 35 tokens in 0.899 s = 38.94 tok/s, 42.8 GB/s of weights (1099.4 MB per 
 | `--ctx N` | KV cache size in positions (default 2048, or the model's training context if smaller) |
 | `--threads N` | threads for the kernels (default: all) |
 | `--kv-type T` | KV cache element type: `f32` (default) or `f16`, half the memory (llama.cpp's default) |
+| `--batch N` | prompt tokens processed together (default 512; 1: one at a time; the logits are the same) |
 | `--temp T` | sampling temperature (default 0: greedy argmax) |
 | `--top-p P` | nucleus sampling threshold in [0, 1] (default 0.9; 0 or 1 samples from the whole distribution) |
 | `--seed N` | RNG seed for sampling (default 0: the current time, as run.c) |
@@ -91,8 +92,14 @@ logits divided by the temperature, softmax, one random draw from run.c's xorshif
 top-p (nucleus) sampling, or sampling from the whole distribution when top-p is 0 or 1. The same
 `--seed` gives the same text as run.c's `-s` (see verification below). Generation stops after
 `--steps` positions, or when the model generates EOS (llama2.c models also stop at BOS, as run.c
-does). `achieved tok/s` is timed from the first token, like run.c; `decode` counts only the steps
-after the prompt, like llama.cpp's "eval time".
+does). `prefill` times the prompt, up to the first generated token; `decode` counts only the steps
+after it, like llama.cpp's "eval time".
+
+The prompt is processed in batches (`Transformer::prefill`): all its tokens go through each layer
+together, so each weight matrix is read once per batch instead of once per token, with the K/V rows
+of the whole batch written before each token attends to the positions up to its own. The logits
+are bit-identical to feeding the prompt one token at a time (`--batch 1`), which the tests check
+on every model.
 
 The KV cache holds f32 by default, as run.c's does. `--kv-type f16` stores keys and values as fp16
 (46.1 MB instead of 92.3 MB for TinyLlama's 2048 positions); attention converts each row back to
