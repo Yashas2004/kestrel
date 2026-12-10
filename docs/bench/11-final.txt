@@ -1,0 +1,101 @@
+CPU: 13th Gen Intel(R) Core(TM) i5-13450HX (6 P-cores w/ HT + 4 E-cores = 16 threads; WSL2 reports 8x2), 20 MiB L3,
+     7 GiB of RAM visible to WSL2 (kernel 6.6.87.2-microsoft-standard-WSL2)
+Build: Release (-O3 -DNDEBUG -march=native), OpenMP, c++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0; kestrel 791221f
+Reference: llama.cpp 279ba5e, CPU, Release, GGML_NATIVE=ON, llama-bench with stock settings: F16 KV cache,
+     flash attention auto, n_batch 2048 / n_ubatch 512, Q4_0 layer matrices repacked (CPU_REPACK) for its 8x8 kernels.
+Models: TinyLlama 1.1B Chat, GGUF Q8_0 (1099.4 MB of weights read per decode step) and Q4_0 (599.1 MB: Q4_0
+     layers and token embedding, Q6_K output). kestrel uses its default F32 KV cache.
+Machine state: no other sessions or builds; model files in the page cache; every binary warmed up once first.
+
+Method. 5 rounds; in each round every configuration runs once, in a fixed interleaved order (for T in 1, 6:
+for model in Q8_0, Q4_0: kestrel decode, llama.cpp decode, kestrel prefill batched, kestrel prefill token by
+token, llama.cpp prefill; then the two -ffp-contract builds). The tables give the median of the 5 runs.
+Threads: kestrel --threads T (OpenMP), llama-bench -t T.
+  Decode:  kestrel_cli --model M --prompt "Once upon a time" --steps 69 --threads T
+           stderr "decode:" line = the 63 steps after the first generated token (64 generated in all)
+           llama-bench -m M -t T -p 0 -n 64 -r 1 -o jsonl   (tg64, avg_ts)
+  Prefill: kestrel_cli --model M --prompt <P> --steps 128 --threads T --batch 512 (batched) or --batch 1
+           stderr "prefill:" line = the 128 prompt positions (127 tokens of text + BOS, counted by
+           llama-tokenize and by kestrel), from the start of generation to the end of the prompt
+           llama-bench -m M -t T -p 128 -n 0 -r 1 -o jsonl  (pp128, avg_ts)
+  P = "The history of the city begins in the twelfth century, ... A great fire in seventeen ten destroyed most
+       of the wooden houses" (the first 127 tokens of a scratch paragraph).
+GB/s = weight bytes per decode step x tok/s; % of the 58.5 GB/s read-only STREAM ceiling at 6 threads
+(docs/bench/05; the 1-thread ceiling is 24.2 GB/s). llama.cpp is credited with the same bytes per token.
+Correctness was not traded for any of this: batched prefill is bit-identical to token-by-token (tests), and the
+quantized kernels are bit-identical to ggml's vec_dot (README).
+
+
+== Decode, 64 generated tokens (kestrel: 63 timed steps after the first; llama-bench tg64) ==
+model  thr  kestrel tok/s   GB/s %ceil   llama.cpp tok/s   GB/s %ceil     k/l
+Q8_0     1          17.75   19.5   33%             14.86   16.3   28%    1.19
+Q8_0     6          42.20   46.4   79%             46.11   50.7   87%    0.92
+Q4_0     1          17.33   10.4   18%             24.07   14.4   25%    0.72
+Q4_0     6          60.07   36.0   62%             77.22   46.3   79%    0.78
+
+== Prefill, 128-token prompt (kestrel prefill line; llama-bench pp128) ==
+model  thr    batched token-by-token speedup   llama.cpp   batched/llama
+Q8_0     1       39.0           17.8   2.20x        56.0            0.70
+Q8_0     6      127.0           42.5   2.99x       177.4            0.72
+Q4_0     1       36.8           17.2   2.14x        76.3            0.48
+Q4_0     6      119.2           59.1   2.02x       267.2            0.45
+
+== -ffp-contract=off on src/quant.cpp, TinyLlama Q8_0 decode tok/s ==
+1 thread(s): with -ffp-contract=off 17.86, GCC default 17.68 (+1.0%)
+6 thread(s): with -ffp-contract=off 42.41, GCC default 42.02 (+0.9%)
+
+== All runs (5 interleaved rounds, in order) ==
+contract Q8_0  1T ffp-contract-off         17.69 17.70 17.86 17.86 17.88
+contract Q8_0  1T gcc-default              17.60 17.36 17.84 17.68 17.85
+contract Q8_0  6T ffp-contract-off         41.78 42.41 40.56 43.56 42.74
+contract Q8_0  6T gcc-default              42.02 41.15 40.72 43.29 42.14
+decode   Q4_0  1T kestrel                  17.36 17.05 17.22 17.33 17.46
+decode   Q4_0  1T llama.cpp                24.02 24.07 23.41 25.59 25.16
+decode   Q4_0  6T kestrel                  60.07 59.92 56.09 60.38 60.94
+decode   Q4_0  6T llama.cpp                77.22 78.26 70.40 78.04 76.81
+decode   Q8_0  1T kestrel                  17.05 17.83 17.78 17.64 17.75
+decode   Q8_0  1T llama.cpp                14.86 15.34 13.71 15.26 13.43
+decode   Q8_0  6T kestrel                  42.20 41.31 33.56 42.86 42.66
+decode   Q8_0  6T llama.cpp                45.98 46.76 39.16 46.11 46.33
+prefill  Q4_0  1T kestrel-batched          34.07 36.30 36.77 36.80 36.91
+prefill  Q4_0  1T kestrel-token-by-token   17.10 16.93 17.18 17.34 17.17
+prefill  Q4_0  1T llama.cpp                76.33 75.94 76.47 76.93 75.94
+prefill  Q4_0  6T kestrel-batched          121.77 117.40 113.62 124.72 119.25
+prefill  Q4_0  6T kestrel-token-by-token   59.15 58.99 56.80 61.97 59.63
+prefill  Q4_0  6T llama.cpp                267.68 265.56 267.23 280.54 257.33
+prefill  Q8_0  1T kestrel-batched          39.12 38.97 39.07 38.90 39.00
+prefill  Q8_0  1T kestrel-token-by-token   17.75 17.80 17.58 17.37 17.75
+prefill  Q8_0  1T llama.cpp                56.02 56.35 55.94 55.63 56.17
+prefill  Q8_0  6T kestrel-batched          122.70 129.48 116.67 131.47 126.96
+prefill  Q8_0  6T kestrel-token-by-token   42.51 43.18 39.13 42.93 42.51
+prefill  Q8_0  6T llama.cpp                179.98 190.70 160.20 177.39 169.00
+
+== Reading the numbers ==
+Decode. Q8_0 is where it was in docs/bench/10 (17.77 / 43.81 tok/s then, 17.75 / 42.20 now): 1.19x llama.cpp at
+1 thread, 0.92x at 6. Q4_0 is slower than llama.cpp at both thread counts (0.72x, 0.78x). At 1 thread kestrel's
+Q4_0 decode is no faster than its Q8_0 (17.3 vs 17.8 tok/s) although it reads 45% fewer bytes: the kernel is
+compute-bound on expanding nibbles, while llama.cpp runs Q4_0 through its repacked 8x8 GEMV kernels, which round
+differently from vec_dot (so kestrel, matching vec_dot bit for bit, does not use that layout). At 6 threads
+Q4_0 reaches 62% of the ceiling against llama.cpp's 79%.
+
+Prefill. Batching the prompt is 2.0-3.0x faster than token-by-token prefill: each weight matrix is read once per
+batch, and the kernel reuses each loaded weight block for 4 tokens. llama.cpp is still faster: 1.4x (Q8_0) and
+2.1-2.2x (Q4_0). Its prompt path uses GEMM kernels (llamafile's tinyBLAS for Q8_0, the repacked Q4_0 GEMM) with
+their own accumulation order; kestrel's batched kernel keeps ggml's vec_dot order per (row, token) so that the
+logits do not depend on batching, and is compute-bound with that per-block arithmetic. Token-by-token prefill
+runs at decode speed, as expected.
+
+-ffp-contract=off (added for bit-exact Q8_K quantization). Q8_0 decode with and without it: +1.0% (1 thread)
+and +0.9% (6 threads) in its favour, both within the run-to-run spread, so no measurable cost. This is also
+what the code says: a function-by-function comparison of quant.cpp's disassembly from the two builds differs
+only in fp32_to_fp16_portable (unused in F16C builds) and quantize_row_q8_K (Q6_K activations); every Q8_0 and
+Q4_0 kernel is instruction-identical. Against docs/bench/10: 1 thread is unchanged (17.77 -> 17.75); 6 threads
+is 3.7% lower (43.81 -> 42.20), and llama.cpp at 6 threads is also 3.3% lower than in that run (47.67 ->
+46.11), so that drift is the machine state, not the flag.
+
+Caveats. One laptop under WSL2; the CPU clock is not fixed and Windows schedules threads across P and E cores.
+kestrel's 1-thread runs repeat within ~5% (llama.cpp's within ~10-14%: 13.43-15.34 tok/s for Q8_0 decode). Round 3
+was slow for every 6-thread configuration (e.g. decode Q8_0: kestrel 33.56, llama.cpp 39.16), which the medians
+absorb. llama-bench's tg64 starts from an empty context while kestrel's decode covers
+positions 5-68; at these lengths attention is a small part of a step. kestrel uses an F32 KV cache and
+llama.cpp an F16 one with flash attention.
