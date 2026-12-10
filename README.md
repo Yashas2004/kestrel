@@ -246,7 +246,7 @@ for Q8_0 plus a chat reply that must stop at EOS, the 41 before the near-tie for
 the AVX2 kernels are built in (skipped in a plain Debug build, where the scalar fallback would take
 minutes). Tests that need a model skip cleanly when `models/` is empty.
 
-**Build configurations.** All 155 tests pass in four configurations:
+**Build configurations.** All 161 tests pass in four configurations:
 
 | Configuration | Purpose |
 |---|---|
@@ -271,15 +271,18 @@ Machine: Intel Core i5-13450HX laptop (6 P-cores with Hyper-Threading + 4 E-core
 Raw results and commands are in [docs/bench/](docs/bench/).
 
 Caveats, honestly: this is one laptop under WSL2. The CPU clock is not fixed and was not measured,
-and Windows schedules the threads across P and E cores. Single-thread numbers repeat within a few
-percent; 6-thread numbers swing by 10 to 20% between runs. Later comparisons therefore run
+and Windows schedules the threads across P and E cores. kestrel's single-thread numbers repeat
+within a few percent (llama.cpp's varied by up to 14% in the final pass); 6-thread numbers swing by
+10 to 20% between runs. Later comparisons therefore run
 variants interleaved and report medians, but differences of a few percent at 6 threads are within
 noise.
 
-### Matmul (prefill-style), single precision
+### Matmul, single precision
 
-N x N x N, GFLOP/s. Single-core peak is taken as 147 GFLOP/s: 2 FMA units x 8 floats x 2 FLOP x
-4.6 GHz (the P-core maximum turbo in Intel's specification).
+The packed f32 matmul. It is a kernel exercise: the forward pass does not use it, because quantized
+prefill uses the bit-exact batched kernels described below. N x N x N, GFLOP/s. Single-core peak
+is taken as 147 GFLOP/s: 2 FMA units x 8 floats x 2 FLOP x 4.6 GHz (the P-core maximum turbo in
+Intel's specification).
 
 | Version | N=1024 | % of 1-core peak | Source |
 |---|---|---|---|
@@ -308,22 +311,60 @@ bytes read, and every matrix here is larger than L3, or cycled through copies th
 Q8_0 stores 34 bytes per 32 weights instead of 128, so at the same GB/s it is 3.8x faster than f32.
 At 1 thread the Q8_0 kernel is limited by compute, not bandwidth.
 
-### TinyLlama 1.1B Q8_0 decode vs llama.cpp
+### TinyLlama 1.1B vs llama.cpp: decode
 
-Prompt "Once upon a time", 64 generated tokens; decode-only speed over the 63 steps after the
-first token (llama.cpp's "eval time"), median of 3 interleaved runs. 1,099.4 MB of weights are read
-per token. llama.cpp is commit 279ba5e, CPU Release build with `GGML_NATIVE=ON`, stock settings
-([10-q8_0-multirow](docs/bench/10-q8_0-multirow.txt), earlier run in
-[09-tinyllama-decode](docs/bench/09-tinyllama-decode.txt)).
+Final numbers from one interleaved pass ([11-final](docs/bench/11-final.txt)): 5 rounds, each
+running every configuration once, median of the 5. Nothing else was running. llama.cpp is commit
+279ba5e (CPU Release build, `GGML_NATIVE=ON`) through `llama-bench` with stock settings: F16 KV
+cache, flash attention, and its Q4_0 matrices repacked for its own 8x8 kernels. kestrel uses its
+f32 KV cache. Decode is 64 generated tokens (`llama-bench -n 64`; kestrel times the 63 steps
+after the first). GB/s is the weight bytes read per step (1,099.4 MB for Q8_0, 599.1 MB for Q4_0)
+times tok/s, as a share of the 58.5 GB/s ceiling.
 
-| Threads | kestrel tok/s | kestrel GB/s | llama.cpp tok/s | llama.cpp GB/s | kestrel / llama.cpp |
-|---|---|---|---|---|---|
-| 1 | 17.77 | 19.5 (33% of 58.5) | 14.57 | 16.0 (27%) | 1.22 |
-| 6 | 43.81 | 48.2 (82%) | 47.67 | 52.4 (90%) | 0.92 |
+| Model | Threads | kestrel tok/s | kestrel GB/s | llama.cpp tok/s | llama.cpp GB/s | kestrel / llama.cpp |
+|---|---|---|---|---|---|---|
+| Q8_0 | 1 | 17.75 | 19.5 (33%) | 14.86 | 16.3 (28%) | 1.19 |
+| Q8_0 | 6 | 42.20 | 46.4 (79%) | 46.11 | 50.7 (87%) | 0.92 |
+| Q4_0 | 1 | 17.33 | 10.4 (18%) | 24.07 | 14.4 (25%) | 0.72 |
+| Q4_0 | 6 | 60.07 | 36.0 (62%) | 77.22 | 46.3 (79%) | 0.78 |
 
-At 1 thread kestrel is faster: its Q8_0 kernel does the same arithmetic as ggml's, but four rows
-share each activation block and the weights are prefetched. At 6 threads llama.cpp gets closer to
-the memory ceiling.
+- **Q8_0 at 1 thread, kestrel is faster.** Its kernel does the same arithmetic as ggml's, but four
+  rows share each activation block and the weights are prefetched.
+- **Q8_0 at 6 threads, llama.cpp gets closer to the memory ceiling.**
+- **Q4_0, llama.cpp is faster at both thread counts.** At 1 thread kestrel's Q4_0 kernel is
+  compute-bound on unpacking nibbles: it decodes no faster than Q8_0 while reading 45% fewer bytes.
+  llama.cpp's repacked Q4_0 layout feeds its kernels more efficiently, but rounds differently from
+  `vec_dot`. kestrel keeps `vec_dot`'s order to stay bit-exact, so it does not use that layout.
+- **The earlier Q8_0 numbers hold.** In [10](docs/bench/10-q8_0-multirow.txt) Q8_0 decoded at
+  17.77 / 43.81 tok/s. The 6-thread figure is now 3.7% lower, but llama.cpp's is 3.3% lower than in
+  that run too, so this is the machine's state.
+- **`-ffp-contract=off` costs nothing.** It is set on `src/quant.cpp` for bit-exact Q8_K. Builds
+  with and without it decode Q8_0 within 1% of each other (noise), and their Q8_0 and Q4_0 kernels
+  compile to identical instructions.
+
+### TinyLlama 1.1B vs llama.cpp: prefill
+
+A 128-token prompt (127 tokens of text plus BOS). kestrel is measured with batched prefill and with
+`--batch 1` (one token at a time); llama.cpp with `llama-bench -p 128`. Both report prompt tokens
+per second.
+
+| Model | Threads | kestrel batched | kestrel token by token | batched speedup | llama.cpp | kestrel / llama.cpp |
+|---|---|---|---|---|---|---|
+| Q8_0 | 1 | 39.0 | 17.8 | 2.20x | 56.0 | 0.70 |
+| Q8_0 | 6 | 127.0 | 42.5 | 2.99x | 177.4 | 0.72 |
+| Q4_0 | 1 | 36.8 | 17.2 | 2.14x | 76.3 | 0.48 |
+| Q4_0 | 6 | 119.2 | 59.1 | 2.02x | 267.2 | 0.45 |
+
+- **Batching is 2-3x faster than token-by-token prefill.** Each weight matrix is read once per
+  batch, and each loaded weight block serves 4 tokens.
+- **llama.cpp is still faster.** Its prompt path uses GEMM kernels: llamafile's tinyBLAS for Q8_0,
+  the repacked Q4_0 GEMM. Those have their own accumulation order.
+- **kestrel's batched kernel keeps `vec_dot`'s per-block order for every (row, token).** That is
+  why batched logits equal token-by-token logits bit for bit. With that arithmetic the kernel is
+  compute-bound.
+- **The run-to-run spread is wide.** kestrel's 1-thread runs repeat within ~5%. llama.cpp's
+  1-thread decode varied by up to 14%. One of the five rounds was slow for every 6-thread
+  configuration, which the medians absorb.
 
 ## Architecture
 
@@ -362,6 +403,11 @@ the memory ceiling.
 3. Final RMSNorm, then the output matvec gives the logits; the sampler picks the next token
    (argmax when greedy).
 
+A prompt goes through the same steps in batches (`Transformer::prefill`). Each layer applies every
+weight matrix to all the batch's rows at once with the batched kernels (`matmul_q8_0`,
+`matmul_q4_0`). Then RoPE and the KV-cache writes are done for the whole batch, and each token
+attends to the positions up to its own. Only the last token's logits are computed.
+
 The same pass runs llama2.c and GGUF models: loaders produce weight views, and each matrix
 dispatches on its type to the f32, Q8_0, Q4_0 or Q6_K matvec.
 
@@ -374,8 +420,13 @@ dispatches on its type to the f32, Q8_0, Q4_0 or Q6_K matvec.
   threads, and results that do not depend on the thread count. (The earlier column-chunk GEMV
   reached 72% of the bandwidth ceiling; row-dot reached 91-98%.)
 - **Activations are quantized, as ggml does.** A Q8_0 or Q4_0 matrix multiplies the Q8_0 version
-  of its input, a Q6_K matrix the Q8_K version, so the inner loop is an integer dot product. Each input is quantized once and shared
-  by every matrix that reads it (q/k/v, gate/up).
+  of its input, a Q6_K matrix the Q8_K version, so the inner loop is an integer dot product. Each
+  input is quantized once and shared by every matrix that reads it (q/k/v, gate/up).
+- **Batching never changes the numbers.** The batched kernel reuses each weight block across 4
+  tokens, but every (row, token) dot product gets the single-token kernel's arithmetic in the same
+  order. Prefill logits therefore don't depend on the batch size. This costs speed against
+  llama.cpp's GEMM paths (see Performance), and it lets the golden tests and the llama.cpp
+  comparisons cover prompt processing too.
 - **Bit-exact with ggml where it matters.** The quantized kernels keep ggml's operation order, even
   when a faster order exists (two accumulators was measured and rejected), so disagreements with
   llama.cpp come from elsewhere and can be explained.
@@ -395,8 +446,11 @@ dispatches on its type to the f32, Q8_0, Q4_0 or Q6_K matvec.
   with a clear error. The Q6_K matvec is one row at a time, without the multi-row treatment.
 - **f32 operations differ from ggml in the last bits.** The quantized kernels match ggml exactly;
   RMSNorm, RoPE, softmax and SiLU do not, which decides near-ties such as Q4_0's step 41.
-- **Batched prefill.** Prompts are fed one token at a time. The packed matmul (89% of single-core
-  peak) is benchmarked but not yet used: prefill as one matmul per weight would use it.
+- **Prefill speed.** Batched prefill keeps ggml's per-block dot-product order so that it is
+  bit-identical to token-by-token, and reaches 45-72% of llama.cpp's prompt speed. A GEMM-style
+  kernel (more tokens per loaded block, or the packed f32 matmul on dequantized tiles) would be
+  faster but would change the rounding, so the logits would then depend on the batch size.
+- **Q4_0 decode.** Compute-bound on nibble unpacking at 1 thread (0.72x llama.cpp).
 - **Sampling.** Temperature and top-p (as llama2.c); no top-k, min-p or repetition penalty.
 - **Chat templates.** Only TinyLlama's Zephyr-style template is recognized; there is no Jinja
   engine. Outside chat mode, special-token text in a prompt is not parsed.
